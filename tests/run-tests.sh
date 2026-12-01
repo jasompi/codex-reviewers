@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2164,SC2120  # tests cd into throwaway repos; args_of defaults to call 1
+# Tests for scripts/codex-review.sh against tests/mock-codex. Needs git and jq; no network.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="$HERE/../scripts/codex-review.sh"
+T="$(mktemp -d "${TMPDIR:-/tmp}/codex-review-tests.XXXXXX")"
+trap 'rm -rf "$T"' EXIT
+
+export CODEX_BIN="$HERE/mock-codex"
+export CODEX_REVIEW_DIR="$T/state"
+export CODEX_REVIEW_RULES_DIR="$T/rules"
+export CODEX_HOME="$T/codex-home"
+export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1; : > "$T/gitconfig"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+unset MOCK_MODE MOCK_ANSWERS CODEX_REVIEW_TIMEOUT 2>/dev/null || true
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS + 1)); echo "ok   $1"; }
+bad()  { FAIL=$((FAIL + 1)); echo "FAIL $1"; [[ -n "${2:-}" ]] && echo "$2" | sed 's/^/     /'; }
+check() { local name="$1"; shift; if "$@"; then ok "$name"; else bad "$name" "${OUT:-}"; fi; }
+
+# run [args...]: runs the script with a fresh mock state; sets OUT and RC.
+run() {
+  export MOCK_STATE="$T/mock-$RANDOM$RANDOM"
+  OUT="$("$SCRIPT" "$@" 2>&1)"; RC=$?
+}
+# again: like run, but keeps the mock state's call counter (for MOCK_ANSWERS numbering).
+run_more() { OUT="$("$SCRIPT" "$@" 2>&1)"; RC=$?; }
+review_id() { sed -n 's/^REVIEW_ID: //p' <<<"$OUT" | tail -1; }
+answers() {  # answers DIR JSON... — answer-1.json, answer-2.json, ...
+  local d="$1" i=1; shift; mkdir -p "$d"
+  for j in "$@"; do printf '%s\n' "$j" > "$d/answer-$i.json"; i=$((i + 1)); done
+  export MOCK_ANSWERS="$d"
+}
+finding() {  # finding BLOCKING [INTRODUCED_BY]
+  printf '{"severity":"high","blocking":%s,"origin":"%s","introduced_by":"%s","location":"a.txt:1","problem":"p","failure_scenario":"f","fix":"x","confidence":"high"}' \
+    "$1" "$([[ -n "${2:-}" ]] && echo introduced_by_fix || echo new_area)" "${2:-}"
+}
+new_repo() {
+  local d="$T/repo-$RANDOM$RANDOM"; mkdir -p "$d"
+  (cd "$d" && git init -q -b main && echo one > a.txt && git add a.txt && git commit -qm init)
+  echo "$d"
+}
+prompt_of() { cat "$MOCK_STATE/prompt-${1:-1}"; }
+args_of() { cat "$MOCK_STATE/args-${1:-1}"; }
+
+# --- usage -------------------------------------------------------------------------------
+
+run;                       check "no args is a usage error" test "$RC" -eq 2
+run bogus;                 check "unknown command is a usage error" test "$RC" -eq 2
+run plan;                  check "plan without --doc is refused" test "$RC" -eq 2
+run code --preset design;  check "--preset design points to api" grep -q 'preset api' <<<"$OUT"
+
+# --- plan outside git; review section stripped; work dir ----------------------------------
+
+P="$T/outside/plan.md"; mkdir -p "$T/outside"
+printf '# Plan\n\nDo the thing.\n\n## Plan reviews\n\n- Codex round 1: SECRET-REVIEW-TEXT\n\n### details\nmore\n' > "$P"
+unset MOCK_ANSWERS
+run plan --doc "$P"
+check "plan outside git succeeds" test "$RC" -eq 0
+check "no findings is APPROVE" grep -q '^VERDICT: APPROVE' <<<"$OUT"
+check "outside git passes --skip-git-repo-check" grep -qx -- '--skip-git-repo-check' <(args_of)
+check "the review section is stripped" bash -c '! grep -q SECRET-REVIEW-TEXT "$1" && grep -q "Do the thing" "$1"' _ "$MOCK_STATE/prompt-1"
+check "web search off and read-only" bash -c 'grep -qx "web_search=\"disabled\"" "$1" && grep -qx read-only "$1"' _ "$MOCK_STATE/args-1"
+check "effort defaults to medium" grep -qx 'model_reasoning_effort=medium' <(args_of)
+check "round-1 budget is 6" grep -q 'at most 6 shell commands' <(prompt_of)
+
+(unset TMPDIR CODEX_REVIEW_DIR; export MOCK_STATE="$T/mock-tmpdir"; out="$("$SCRIPT" plan --doc "$P" 2>&1)"; rc=$?
+ id="$(sed -n 's/^REVIEW_ID: //p' <<<"$out")"; [[ -n "$id" ]] && rm -rf "/tmp/codex-reviews/$id"; [[ $rc -eq 0 && "$out" == *"SAVED: /tmp/codex-reviews/"* ]])
+check "TMPDIR and CODEX_REVIEW_DIR unset fall back to /tmp" test $? -eq 0
+
+# --- design --------------------------------------------------------------------------------
+
+R="$(new_repo)"
+printf '<html>mock</html>\n' > "$R/mock.dc.html"; printf '# Handoff\n' > "$R/HANDOFF.md"
+run design --doc "$R/mock.dc.html";                 check "design refuses an .html doc" test "$RC" -eq 2
+run design --doc "$R/HANDOFF.md" --ref "$R/mock.dc.html"; check "design refuses an .html --ref" test "$RC" -eq 2
+(cd "$R" && printf '# Design\n\nv1\n' > design.md && git add design.md && git commit -qm d && printf '# Design\n\nv2 CHANGED\n' > design.md)
+run design --doc "$R/design.md" --since HEAD
+check "design --since succeeds" test "$RC" -eq 0
+check "--since adds the change under review" bash -c 'grep -q "<change_under_review>" "$1" && grep -q "^+v2 CHANGED" "$1"' _ "$MOCK_STATE/prompt-1"
+check "design uses the design prompt" grep -q 'Review type: design document' <(prompt_of)
+run plan --doc "$R/design.md" --since HEAD;         check "--since is refused for plan" test "$RC" -eq 2
+
+# --- rules: user-level only, never from the checkout ----------------------------------------
+
+mkdir -p "$T/rules"; echo "USER-LEVEL-RULE" > "$T/rules/$(basename "$R").md"
+echo "CHECKOUT-RULE" > "$R/.codex-review.md"
+run code --files "$R/a.txt"
+check "user-level rules are included" grep -q USER-LEVEL-RULE <(prompt_of)
+check "rules in the checkout are not" bash -c '! grep -q CHECKOUT-RULE <(grep -v "codex-review.md" "$1")' _ "$MOCK_STATE/prompt-1"
+rm -f "$T/rules/$(basename "$R").md" "$R/.codex-review.md"
+mkdir -p "$R/newdir"; echo UNTRACKED-CONTENT > "$R/newdir/n.txt"
+run code --files "$R/newdir"
+check "--files on a directory includes untracked files" grep -q UNTRACKED-CONTENT <(prompt_of)
+
+# --- code snapshots ------------------------------------------------------------------------
+
+R="$(new_repo)"
+(cd "$R" && echo STAGED > a.txt && git add a.txt && echo UNSTAGED > a.txt)
+OUT="$(cd "$R" && MOCK_STATE="$T/mock-staged" "$SCRIPT" code --staged 2>&1)"; RC=$?
+ID="$(review_id)"
+check "staged snapshot has the staged text only" bash -c 'grep -q "^+STAGED" "$1" && ! grep -q UNSTAGED "$1"' _ "$CODEX_REVIEW_DIR/$ID/snapshot-1.txt"
+
+R="$(mktemp -d "$T/unborn.XXXX")"
+(cd "$R" && git init -q -b main && echo FIRST > f.txt && git add f.txt && echo SECOND >> f.txt)
+OUT="$(cd "$R" && MOCK_STATE="$T/mock-unborn" "$SCRIPT" code 2>&1)"; RC=$?; ID="$(review_id)"
+check "unborn HEAD: review runs" test "$RC" -eq 0
+check "unborn HEAD: staged and unstaged both captured" bash -c 'grep -q "^+FIRST" "$1" && grep -q "^+SECOND" "$1"' _ "$CODEX_REVIEW_DIR/$ID/snapshot-1.txt"
+
+R="$(new_repo)"
+(cd "$R" && echo two >> a.txt && printf '\x00\x01\x02binary' > img.bin)
+idx_before="$(cd "$R" && shasum .git/index)"; touch "$R/a.txt"
+OUT="$(cd "$R" && MOCK_STATE="$T/mock-bin" "$SCRIPT" code 2>&1)"; RC=$?; ID="$(review_id)"
+SNAP="$CODEX_REVIEW_DIR/$ID/snapshot-1.txt"
+check "binary untracked file appears as path and hash" grep -q 'new file: img.bin (binary, .* sha256 ' "$SNAP"
+check "text change sits next to it" grep -q '^+two' "$SNAP"
+check ".git/index untouched by a stat-only change" test "$idx_before" == "$(cd "$R" && shasum .git/index)"
+check "changed files are named for the reviewer" grep -q '^- a.txt' "$T/mock-bin/prompt-1"
+
+# A staged change hidden by a working copy restored to HEAD is still reviewed.
+R="$(new_repo)"
+(cd "$R" && echo STAGED-ONLY > a.txt && git add a.txt && echo one > a.txt)
+OUT="$(cd "$R" && MOCK_STATE="$T/mock-hidden" "$SCRIPT" code 2>&1)"; RC=$?; ID="$(review_id)"
+check "a staged change under a restored working copy is captured" grep -q '^+STAGED-ONLY' "$CODEX_REVIEW_DIR/$ID/snapshot-1.txt"
+
+# Relative --files from a subdirectory resolves against the caller's directory.
+R="$(new_repo)"; mkdir -p "$R/src"; echo SUBDIR-FILE > "$R/src/app.ts"
+OUT="$(cd "$R/src" && MOCK_STATE="$T/mock-rel" "$SCRIPT" code --files app.ts 2>&1)"; RC=$?
+check "relative --files resolves from the caller's directory" grep -q SUBDIR-FILE "$T/mock-rel/prompt-1"
+
+# Untracked symlinks are shown as links, not followed.
+echo SECRET-TARGET > "$T/outside-secret"; ln -s "$T/outside-secret" "$R/link"
+OUT="$(cd "$R" && MOCK_STATE="$T/mock-link" "$SCRIPT" code 2>&1)"; RC=$?
+check "symlinks are shown as links" bash -c 'grep -q "link (symlink -> " "$1" && ! grep -q SECRET-TARGET "$1"' _ "$T/mock-link/prompt-1"
+
+# More than 200 files is refused, not truncated.
+mkdir -p "$R/many"; for i in $(seq 1 201); do echo "$i" > "$R/many/f$i.txt"; done
+run code --files "$R/many"
+check "a --files scope over 200 files is refused" bash -c '[[ $1 -eq 2 ]] && grep -q "over 200" <<<"$2"' _ "$RC" "$OUT"
+
+# --since: no change exits 3; a real change is framed for round 1 and pinned to a commit.
+R="$(new_repo)"
+(cd "$R" && printf '# D\n\nbody\n' > d.md && git add d.md && git commit -qm d && printf '# D\n\nbody\n\n## Review log\n\n- round 1\n' > d.md)
+(cd "$R" && git stash -q)
+run design --doc "$R/d.md" --since HEAD
+check "--since with no change exits 3" test "$RC" -eq 3
+(cd "$R" && git stash pop -q && printf '# D\n\nbody\n\nnew paragraph\n\n## Review log\n\n- round 1\n' > d.md)
+run design --doc "$R/d.md" --since HEAD
+check "--since sees a real change next to a review log" grep -q '^+new paragraph' <(prompt_of)
+check "--since is pinned to a commit" grep -q '"since": "[0-9a-f]\{40\}"' "$CODEX_REVIEW_DIR/$(review_id)/meta.json"
+
+# --- the loop: verdicts, ledger, again ----------------------------------------------------
+
+R="$(new_repo)"
+cd "$R" && echo change >> a.txt
+answers "$T/ans-loop" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true),$(finding false)]}" \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"still wrong"}],"findings":[]}' \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"resolved","note":"ok"}],"findings":[]}'
+run code
+ID="$(review_id)"
+check "a blocking finding is REQUEST_CHANGES" grep -q '^VERDICT: REQUEST_CHANGES' <<<"$OUT"
+check "open blockers are listed" grep -q '^OPEN_BLOCKERS: R1-1$' <<<"$OUT"
+check "round 1 of 3 exits 0" test "$RC" -eq 0
+check "tokens are reported" grep -q '^TOKENS: round input=1000 cached=600 output=50 reasoning=10 calls=2' <<<"$OUT"
+
+echo "R1-1: fixed: changed it" > "$T/resp1"
+run_more again "$ID" --response "$T/resp1"
+check "again on an unchanged target with only 'fixed' exits 3" test "$RC" -eq 3
+
+echo more >> a.txt
+run_more again "$ID" --response "$T/resp1"
+check "a 'fixed' claim stays open when Codex says open" grep -q '^OPEN_BLOCKERS: R1-1$' <<<"$OUT"
+check "follow-up budget is 3" grep -q 'at most 3 shell commands' <(prompt_of 2)
+check "follow-up sends the ledger with the response" grep -q 'Author: fixed: changed it' <(prompt_of 2)
+check "follow-up sends the delta" grep -q '^+more' <(prompt_of 2)
+check "follow-up never resumes" bash -c '! grep -qx resume "$1"' _ "$MOCK_STATE/args-2"
+
+echo "R1-1: declined: out of scope" > "$T/resp2"
+run_more again "$ID" --response "$T/resp2"
+check "a decline may run on an unchanged target" test "$RC" -eq 0
+check "resolved blocker gives APPROVE" grep -q '^VERDICT: APPROVE' <<<"$OUT"
+run_more again "$ID" --response "$T/resp2"
+check "again after the cap (approved) exits 0 and runs nothing" bash -c '[[ $1 -eq 0 && $2 == *"verdict stands"* ]]' _ "$RC" "$OUT"
+run_more status "$ID"
+check "status shows a row per round and a total" bash -c 'grep -q "^3 " <<<"$1" && grep -q "^total" <<<"$1"' _ "$OUT"
+run_more status
+check "status with no id lists reviews" grep -q "$ID" <<<"$OUT"
+cd "$HERE"
+
+# Missing and duplicated prior entries keep a blocker open; the cap exits 5.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-dup" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true),$(finding true)]}" \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"resolved","note":"a"},{"id":"R1-1","status":"open","note":"b"}],"findings":[]}'
+run code --max-rounds 2; ID="$(review_id)"
+echo again >> a.txt
+printf 'R1-1: fixed: a\nR1-2: fixed: b\n' > "$T/resp3"
+run_more again "$ID" --response "$T/resp3"
+check "duplicated and missing prior ids stay open" grep -q '^OPEN_BLOCKERS: R1-1,R1-2$' <<<"$OUT"
+check "cap reached with blockers exits 5" test "$RC" -eq 5
+cd "$HERE"
+
+# "accepted" closes only a declined or deferred item, never a "fixed" claim; again after an APPROVE cap exits 0.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-acc" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true),$(finding true)]}" \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"accepted","note":"a"},{"id":"R1-2","status":"accepted","note":"b"}],"findings":[]}'
+run code --max-rounds 2; ID="$(review_id)"
+echo again >> a.txt
+printf 'R1-1: fixed: a\nR1-2: declined: edge case\n' > "$T/resp4"
+run_more again "$ID" --response "$T/resp4"
+check "accepted on a fixed claim keeps it open" grep -q '^OPEN_BLOCKERS: R1-1$' <<<"$OUT"
+cd "$HERE"
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-cap-ok" '{"summary":"s","prior":[],"findings":[]}'
+run code --max-rounds 1; ID="$(review_id)"
+echo more >> a.txt; run_more again "$ID" --response "$T/resp4"
+check "again after an approved last round exits 0" test "$RC" -eq 0
+cd "$HERE"
+
+# CHAIN: a blocker introduced by a fix that was itself introduced by a fix.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-chain" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" \
+  "{\"summary\":\"s\",\"prior\":[{\"id\":\"R1-1\",\"status\":\"resolved\",\"note\":\"\"}],\"findings\":[$(finding true R1-1)]}" \
+  "{\"summary\":\"s\",\"prior\":[{\"id\":\"R2-1\",\"status\":\"resolved\",\"note\":\"\"}],\"findings\":[$(finding true R2-1)]}"
+run code --max-rounds 4; ID="$(review_id)"
+echo r2 >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --response "$T/r"
+check "one level of fix-introduced is not a chain" grep -q '^CHAIN: none$' <<<"$OUT"
+echo r3 >> a.txt; echo "R2-1: fixed: y" > "$T/r"; run_more again "$ID" --response "$T/r"
+check "two levels are a CHAIN" grep -q '^CHAIN: R3-1<-R2-1<-R1-1$' <<<"$OUT"
+cd "$HERE"
+
+# Fixed targets are single-round.
+R="$(new_repo)"; cd "$R"
+answers "$T/ans-last" "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}"
+run code --last-commit
+check "--last-commit with a blocker exits 5 (cap 1)" test "$RC" -eq 5
+check "--last-commit shows round 1/1" grep -q '^ROUND: 1/1$' <<<"$OUT"
+cd "$HERE"; unset MOCK_ANSWERS
+
+# --- failures never change state ---------------------------------------------------------
+
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+before="$(ls "$CODEX_REVIEW_DIR" | wc -l)"
+MOCK_MODE=credits run code;  check "out of credits exits 6" test "$RC" -eq 6
+MOCK_MODE=badjson run code;  check "bad JSON exits 1" test "$RC" -eq 1
+MOCK_MODE=fail run code;     check "a Codex failure exits 1" test "$RC" -eq 1
+start=$(date +%s)
+MOCK_MODE=hang CODEX_REVIEW_TIMEOUT=2s run code
+check "a hang times out with 124" test "$RC" -eq 124
+check "the timeout is prompt (< 20s)" test $(( $(date +%s) - start )) -lt 20
+check "failed rounds save no state" test "$(ls "$CODEX_REVIEW_DIR" | wc -l)" -eq "$before"
+CODEX_REVIEW_TIMEOUT=97 run code
+sleep 1
+check "a fast run leaves no watchdog timer behind" bash -c '! pgrep -f "[s]leep 97" >/dev/null'
+cd "$HERE"
+
+R="$(new_repo)"; OUT="$(cd "$R" && MOCK_STATE="$T/mock-clean" "$SCRIPT" code 2>&1)"; RC=$?
+check "a clean tree has nothing to review (3)" test "$RC" -eq 3
+
+echo
+echo "$PASS passed, $FAIL failed"
+[[ $FAIL -eq 0 ]]

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://code.claude.com/schemas/marketplace.json",
+  "name": "codex-reviewers",
+  "description": "Jasom Pi's Claude Code plugins: token-efficient multi-round reviews from OpenAI's Codex CLI.",
+  "owner": {
+    "name": "Jasom Pi",
+    "email": "jasom.pi@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "codex-reviewers",
+      "source": "./",
+      "description": "Plan, design-doc and code reviews from the Codex CLI that converge in few rounds and few tokens."
+    }
+  ]
+}

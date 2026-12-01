@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "codex-review round",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "prior", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "One to three sentences: what was reviewed and the most important thing to address."
+    },
+    "prior": {
+      "type": "array",
+      "description": "One entry per finding listed in the ledger (empty in round 1).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "note"],
+        "properties": {
+          "id": { "type": "string", "description": "The ledger id, e.g. R1-3." },
+          "status": {
+            "type": "string",
+            "enum": ["resolved", "open", "accepted"],
+            "description": "resolved: the fix is verified. accepted: the author's decline or deferral is acceptable under the blocking bar. open: still a problem."
+          },
+          "note": { "type": "string", "description": "One line: why." }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "New findings only. Never repeat a ledger item here; report it in prior.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "severity", "blocking", "origin", "introduced_by", "location",
+          "problem", "failure_scenario", "fix", "confidence"
+        ],
+        "properties": {
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "blocking": { "type": "boolean" },
+          "origin": {
+            "type": "string",
+            "enum": ["new_area", "introduced_by_fix", "missed_earlier"]
+          },
+          "introduced_by": {
+            "type": "string",
+            "description": "The ledger id whose fix introduced this problem, or an empty string."
+          },
+          "location": { "type": "string", "description": "path:line, or a section heading." },
+          "problem": { "type": "string", "description": "One or two sentences." },
+          "failure_scenario": { "type": "string", "description": "Concrete inputs or state that lead to the failure." },
+          "fix": { "type": "string", "description": "The concrete change, preferring the simplest one." },
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+        }
+      }
+    }
+  }
+}

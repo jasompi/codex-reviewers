@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# A stand-in for `codex exec` used by tests/run-tests.sh.
+#
+# It checks the call shape the script must use, saves the prompt and arguments, and answers
+# with the next JSON file from $MOCK_ANSWERS (answer-1.json, answer-2.json, ...; default: no
+# findings). MOCK_MODE: ok (default) | hang | credits | badjson | fail.
+set -uo pipefail
+
+state="${MOCK_STATE:?MOCK_STATE must be set}"
+mkdir -p "$state"
+n=$(( $(cat "$state/calls" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$state/calls"
+printf '%s\n' "$@" > "$state/args-$n"
+cat > "$state/prompt-$n"   # the prompt comes on stdin
+
+has() { local a; for a in "${@:2}"; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
+args=("$@")
+[[ "${args[0]:-}" == exec ]] || { echo "mock-codex: expected 'exec' first" >&2; exit 64; }
+for need in --json --sandbox read-only --output-schema -o -C 'web_search="disabled"'; do
+  has "$need" "${args[@]}" || { echo "mock-codex: missing $need" >&2; exit 64; }
+done
+[[ "${args[${#args[@]}-1]}" == - ]] || { echo "mock-codex: the prompt must come from stdin ('-' last)" >&2; exit 64; }
+has resume "${args[@]}" && { echo "mock-codex: reviews must not resume sessions" >&2; exit 64; }
+
+out=""; prev=""
+for a in "${args[@]}"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
+
+tid="00000000-0000-4000-8000-00000000000$n"
+echo "Reading additional input from stdin..." >&2
+case "${MOCK_MODE:-ok}" in
+  hang)    sleep 300; exit 0 ;;
+  credits) echo '{"type":"error","message":"Your workspace is out of credits."}'; echo "error: out of credits" >&2; exit 1 ;;
+  fail)    echo "error: something broke" >&2; exit 1 ;;
+esac
+echo "{\"type\":\"thread.started\",\"thread_id\":\"$tid\"}"
+echo '{"type":"turn.started"}'
+if [[ -n "${CODEX_HOME:-}" ]]; then
+  mkdir -p "$CODEX_HOME/sessions/2026/01/01"
+  printf '{"type":"token_count"}\n{"type":"token_count"}\n' > "$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$tid.jsonl"
+fi
+if [[ "${MOCK_MODE:-ok}" == badjson ]]; then
+  echo "this is not json" > "$out"
+elif [[ -n "${MOCK_ANSWERS:-}" && -f "$MOCK_ANSWERS/answer-$n.json" ]]; then
+  cp "$MOCK_ANSWERS/answer-$n.json" "$out"
+else
+  echo '{"summary":"Looks fine.","prior":[],"findings":[]}' > "$out"
+fi
+echo '{"type":"item.completed","item":{"type":"agent_message"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10}}'

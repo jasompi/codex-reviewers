@@ -1,0 +1,745 @@
+#!/usr/bin/env bash
+# codex-review.sh — multi-round, read-only reviews with the Codex CLI, built to spend few tokens.
+# Install it on PATH as `codex-review` (a symlink) so the Claude Code sandbox and permission
+# rules can match it by name; see the README.
+#
+# Usage:
+#   codex-review plan   --doc FILE [--ref FILE ...] [options]          round 1 of a plan review
+#   codex-review design --doc FILE [--since REV] [--ref FILE ...] [options]
+#                                                                      round 1 of a design-doc review
+#   codex-review code   [scope] [options]                              round 1 of a code review
+#   codex-review again  ID --response FILE                             the next round
+#   codex-review status [ID]                                           rounds, tokens, open blockers
+#                                                                      (no ID: list recent reviews)
+#
+#   code scopes: --uncommitted (default)   staged, unstaged and untracked changes
+#                --staged                  staged changes only
+#                --branch [BASE]           BASE...HEAD plus uncommitted changes (auto: origin/HEAD, main)
+#                --files P [P ...]         these files or directories (ends at the next --flag)
+#                --last-commit             HEAD (single round)
+#                --range A..B              a commit range (single round)
+#
+#   options:     --focus TEXT              what the requester is worried about
+#                --preset P                security | architecture | api | test
+#                --level TEXT              how strict to be, e.g. "dev tool: normal use only"
+#                --rules FILE              project review rules (exactly this file; the default lookup
+#                                          is ~/.config/codex-reviewers/<repo>.md, never the checkout)
+#                --max-rounds N            default 3
+#                --budget N                shell commands Codex may run in round 1 (default 6)
+#                --model M                 a Codex model id (default: Codex's configured one)
+#                --effort E                minimal|low|medium|high|xhigh (default medium)
+#
+#   again --response FILE: one line per ledger item,
+#                "R1-2: fixed: <what changed>" | "R1-3: declined: <why>" | "R1-4: deferred: <why>"
+#
+# Environment:
+#   CODEX_REVIEW_DIR            state directory (default: $TMPDIR/codex-reviews)
+#   CODEX_REVIEW_TIMEOUT        per round, e.g. 900, 900s or 15m (default 15m)
+#   CODEX_REVIEW_FOLLOWUP_BUDGET  shell commands in follow-up rounds (default 3)
+#   CODEX_REVIEW_INLINE_LIMIT   bytes inlined into the prompt before pointing at a file (default 150000)
+#   CODEX_REVIEW_RULES_DIR      user-level rules, <dir>/<repo name>.md (default ~/.config/codex-reviewers)
+#   CODEX_BIN                   the codex binary (default: codex)
+#
+# Exit codes: 0 ok, 2 usage, 3 nothing to review / nothing changed, 5 round cap reached with
+#             blockers open, 6 out of credits or usage limit, 124 timeout, 127 codex or jq missing,
+#             1 any other Codex failure. A failed round never changes the saved state.
+
+set -uo pipefail
+umask 077   # review state holds source snapshots: keep it private
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+PLUGIN_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+PROMPTS="$PLUGIN_ROOT/prompts"
+SCHEMA="$PLUGIN_ROOT/schemas/review.schema.json"
+
+CODEX_BIN="${CODEX_BIN:-codex}"
+STATE_ROOT="${CODEX_REVIEW_DIR:-${TMPDIR:-/tmp}/codex-reviews}"
+STATE_ROOT="${STATE_ROOT%/}"
+INLINE_LIMIT="${CODEX_REVIEW_INLINE_LIMIT:-150000}"
+FOLLOWUP_BUDGET="${CODEX_REVIEW_FOLLOWUP_BUDGET:-3}"
+RULES_DIR="${CODEX_REVIEW_RULES_DIR:-$HOME/.config/codex-reviewers}"
+FILE_CAP=65536          # an untracked or listed file above this is shown by path, size and hash
+MAX_NONBLOCKING=3
+
+die()  { echo "codex-review: $*" >&2; exit 2; }
+warn() { echo "codex-review: $*" >&2; }
+usage() { sed -n '2,45p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
+abspath() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'; else sha256sum "$1" | awk '{print $1}'; fi
+}
+is_text() { [[ ! -s "$1" ]] || LC_ALL=C grep -Iq . "$1" 2>/dev/null; }
+G() { git -c core.quotepath=off -c diff.autoRefreshIndex=false "$@"; }
+
+need_tools() {
+  command -v jq >/dev/null 2>&1 || { echo "codex-review: jq is required (brew install jq / apt install jq)." >&2; exit 127; }
+}
+need_codex() {
+  command -v "$CODEX_BIN" >/dev/null 2>&1 || {
+    cat >&2 <<'EOF'
+codex-review: the Codex CLI (codex) is not installed or not on PATH.
+Install it (npm install -g @openai/codex, or brew install codex), then run `codex login` once.
+EOF
+    exit 127
+  }
+}
+
+# Seconds from "900", "900s" or "15m".
+to_seconds() {
+  case "$1" in
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *s) echo "${1%s}" ;;
+    *)  echo "$1" ;;
+  esac
+}
+
+# --- capture: writes the review target, as text, to $1 ----------------------------------
+
+# show_file PATH LABEL — a file's text, or its path, size and hash when binary or large.
+show_file() {
+  local f="$1" label="$2" size
+  if [[ -L "$f" ]]; then echo "### $label (symlink -> $(readlink "$f"))"; echo; return; fi
+  size=$(wc -c < "$f" | tr -d ' ')
+  if ! is_text "$f"; then
+    echo "### $label (binary, $size bytes, sha256 $(sha256 "$f"))"
+  elif [[ $size -gt $FILE_CAP ]]; then
+    echo "### $label (large text file, $size bytes, sha256 $(sha256 "$f"); read only the lines you need)"
+  else
+    echo "### $label"
+    echo '```'
+    cat "$f"
+    echo '```'
+  fi
+  echo
+}
+
+untracked_section() {
+  local f any=0
+  while IFS= read -r -d '' f; do
+    [[ -f "$f" ]] || continue
+    [[ $any -eq 1 ]] || { echo; echo "## New untracked files"; echo; any=1; }
+    show_file "$f" "new file: $f"
+  done < <(G ls-files --others --exclude-standard -z)
+}
+
+# Staged and unstaged changes separately, so neither can hide the other (works on an unborn HEAD).
+uncommitted_section() {
+  local staged unstaged
+  staged="$(G diff --cached --no-color --no-ext-diff)"
+  unstaged="$(G diff --no-color --no-ext-diff)"
+  if [[ -n "$staged" ]]; then echo "## Staged changes"; echo; echo "$staged"; echo; fi
+  if [[ -n "$unstaged" ]]; then echo "## Unstaged changes (on top of the staged ones)"; echo; echo "$unstaged"; echo; fi
+  untracked_section
+}
+
+# Strips a "Plan reviews" / "Reviews" / "Review log" section (and its subsections) from a document.
+strip_reviews() {
+  awk '
+    /^#+[ \t]/ {
+      level = length($0) - length(substr($0, match($0, /[^#]/)))
+      title = tolower(substr($0, level + 1)); gsub(/^[ \t]+|[ \t]+$/, "", title)
+      if (skip && level <= skip) skip = 0
+      if (!skip && level >= 2 && (title == "plan reviews" || title == "reviews" || title == "review log" || title == "design reviews")) { skip = level; next }
+    }
+    !skip { if ($0 ~ /^[ \t]*$/) { blanks = blanks $0 "\n" } else { printf "%s", blanks; blanks = ""; print } }
+  ' "$1"
+}
+
+capture() {
+  local out="$1" f base
+  case "$SCOPE" in
+    doc)         strip_reviews "$DOC" > "$out" ;;
+    uncommitted) uncommitted_section > "$out" ;;
+    staged)      G diff --cached --no-color --no-ext-diff > "$out" ;;
+    branch)
+      { G log --format='%h %s' "$BASE..HEAD" && echo && G diff "$BASE...HEAD" --no-color --no-ext-diff; } > "$out" \
+        || die "cannot diff against '$BASE'"
+      local extra; extra="$(uncommitted_section)"
+      if [[ -n "${extra//[[:space:]]/}" ]]; then
+        { echo; echo "## Uncommitted changes on top of the branch"; echo "$extra"; } >> "$out"
+      fi ;;
+    last-commit) G show HEAD --no-color --no-ext-diff --stat --patch > "$out" ;;
+    range)
+      { G log --format='%h %s' "$RANGE" && echo && G diff "$RANGE" --no-color --no-ext-diff; } > "$out" \
+        || die "invalid range '$RANGE'" ;;
+    files)
+      : > "$out"
+      local list="$WORK/files.list"
+      : > "$list"
+      for base in "${FILES[@]}"; do
+        if [[ -d "$base" ]]; then
+          if [[ $IN_GIT -eq 1 ]]; then
+            G ls-files --cached --others --exclude-standard --full-name -- "$base" | sed "s|^|$WORKDIR/|" >> "$list"
+          else
+            find "$base" -type f -not -path '*/.*' >> "$list"
+          fi
+        else
+          echo "$base" >> "$list"
+        fi
+      done
+      if [[ $(wc -l < "$list") -gt 200 ]]; then
+        die "the --files scope has $(wc -l < "$list" | tr -d ' ') files (over 200); name fewer paths"
+      fi
+      while IFS= read -r f; do show_file "$f" "${f#"$WORKDIR"/}" >> "$out"; done < "$list" ;;
+  esac
+}
+
+# Files the review target names, for the prompt's "worth reading" list (at most 25).
+referenced_files() {
+  local cand
+  if [[ "$SCOPE" == doc ]]; then
+    grep -oE '`[A-Za-z0-9_./@-]+[./][A-Za-z0-9_.@-]+`' "$1" 2>/dev/null | tr -d '`' | sed 's/:[0-9].*$//' | sort -u \
+      | while IFS= read -r cand; do [[ -f "$WORKDIR/$cand" ]] && echo "$cand"; done | head -25
+  else
+    grep -E '^\+\+\+ b/|^### (new file: )?[^ ]' "$1" 2>/dev/null \
+      | sed -E 's#^\+\+\+ b/##; s#^\#\#\# (new file: )?##; s# \(.*$##' | sort -u | head -25
+  fi
+}
+
+# --- prompt pieces ------------------------------------------------------------------------
+
+INLINE_LEFT=0
+# emit_block TAG FILE — inline FILE, or point at it when it would pass the inline budget.
+emit_block() {
+  local tag="$1" file="$2" size
+  size=$(wc -c < "$file" | tr -d ' ')
+  echo "<$tag>"
+  if [[ $size -le $INLINE_LEFT ]]; then
+    INLINE_LEFT=$((INLINE_LEFT - size)); cat "$file"
+  else
+    echo "Too large to inline ($size bytes). Read only the parts you need from: $file"
+  fi
+  echo "</$tag>"
+}
+
+common_prompt() {  # $1 = budget
+  sed -e "s/{{BUDGET}}/$1/g" -e "s/{{MAX_NONBLOCKING}}/$MAX_NONBLOCKING/g" "$PROMPTS/_common.md"
+  echo; cat "$PROMPTS/$TYPE.md"
+  if [[ -n "$PRESET" ]]; then echo; cat "$PROMPTS/presets/$PRESET.md"; fi
+  if [[ -n "$RULES_FILE" ]]; then echo; echo "# Project review rules"; echo; cat "$RULES_FILE"; fi
+  if [[ -n "$LEVEL" ]]; then echo; echo "# Level"; echo; echo "$LEVEL"; fi
+  if [[ -n "$FOCUS" ]]; then echo; echo "# The requester's focus"; echo; echo "$FOCUS"; fi
+}
+
+# --- running codex ------------------------------------------------------------------------
+
+# run_codex PROMPT_FILE OUT_JSON EVENTS ERR — runs one Codex turn under a watchdog.
+# Sets RUN_SECONDS. Returns 0, 6 (credits), 124 (timeout) or 1.
+run_codex() {
+  local prompt="$1" out="$2" events="$3" err="$4" secs cpid wpid status start flag="$WORK/timed-out"
+  local args=(exec --json --sandbox read-only -C "$WORKDIR" -c "model_reasoning_effort=$EFFORT"
+              -c 'web_search="disabled"' --output-schema "$SCHEMA" -o "$out")
+  [[ $IN_GIT -eq 1 ]] || args+=(--skip-git-repo-check)
+  [[ -n "$MODEL" ]] && args+=(-m "$MODEL")
+  args+=(-)
+  secs="$(to_seconds "${CODEX_REVIEW_TIMEOUT:-15m}")"
+  [[ "$secs" =~ ^[0-9]+$ && $secs -gt 0 ]] || die "bad CODEX_REVIEW_TIMEOUT '${CODEX_REVIEW_TIMEOUT:-}'"
+  rm -f "$flag"
+  start=$(date +%s)
+  "$CODEX_BIN" "${args[@]}" < "$prompt" > "$events" 2> "$err" &
+  cpid=$!
+  # The watchdog decides "timed out" (the flag) before it signals Codex, so the parent never
+  # sees a killed Codex without the flag.
+  (
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & sp=$!
+    wait "$sp"
+    : > "$flag"
+    pkill -TERM -P "$cpid" 2>/dev/null; kill -TERM "$cpid" 2>/dev/null
+    sleep 5
+    pkill -KILL -P "$cpid" 2>/dev/null; kill -KILL "$cpid" 2>/dev/null
+  ) &
+  wpid=$!
+  wait "$cpid"; status=$?
+  kill -TERM "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  RUN_SECONDS=$(( $(date +%s) - start ))
+  if [[ -f "$flag" ]]; then
+    echo "codex-review: Codex timed out after ${secs}s. Narrow the scope, lower --effort or --budget, or raise CODEX_REVIEW_TIMEOUT." >&2
+    return 124
+  fi
+  local all; all="$(cat "$err"; grep -E '"type":"(error|turn\.failed)"' "$events" 2>/dev/null)"
+  if grep -qiE 'out of credits|usage limit|rate limit|quota|insufficient_quota' <<<"$all"; then
+    echo "$all" | tail -5 >&2
+    echo "codex-review: Codex is out of credits or hit a usage limit. Nothing was saved; rerun the same command later." >&2
+    return 6
+  fi
+  if [[ $status -ne 0 ]] || [[ ! -s "$out" ]]; then
+    echo "$all" | tail -20 >&2
+    if grep -qiE 'not logged in|unauthori[sz]ed|401|403|login' <<<"$all"; then
+      echo "codex-review: Codex isn't signed in; run \`codex login\` once, then retry." >&2
+    elif grep -qiE 'operation not permitted|network|dns|connect|proxy' <<<"$all"; then
+      cat >&2 <<'EOF'
+codex-review: Codex could not reach the network; the Claude Code sandbox may be blocking it.
+Run this script as `codex-review` (a symlink on PATH) and add it to the sandbox's excluded
+commands in ~/.claude/settings.json, then restart the session:
+  { "sandbox": { "excludedCommands": ["codex-review *"] } }
+EOF
+    fi
+    return 1
+  fi
+  if ! jq -e '(.summary|type=="string") and (.prior|type=="array") and (.findings|type=="array")' "$out" >/dev/null 2>&1; then
+    echo "codex-review: Codex's answer is not the expected JSON; nothing was saved. Raw answer:" >&2
+    head -c 2000 "$out" >&2; echo >&2
+    return 1
+  fi
+  return 0
+}
+
+# usage_json EVENTS THREAD_ID SECONDS — the round's usage as JSON.
+usage_json() {
+  local events="$1" tid="$2" secs="$3" calls="null" rollout home="${CODEX_HOME:-$HOME/.codex}"
+  if [[ -n "$tid" && -d "$home/sessions" ]]; then
+    rollout="$(find "$home/sessions" -name "rollout-*-$tid.jsonl" 2>/dev/null | head -1)"
+    if [[ -n "$rollout" ]]; then
+      calls="$(grep -c '"type":"token_count"' "$rollout" 2>/dev/null)"
+      [[ "$calls" =~ ^[0-9]+$ ]] || calls=null
+    fi
+  fi
+  jq -s --argjson secs "$secs" --argjson calls "$calls" --arg tid "$tid" '
+    [ .[] | select(.type == "turn.completed") | .usage ] as $u
+    | { input:     ([$u[].input_tokens // 0] | add // 0),
+        cached:    ([$u[].cached_input_tokens // 0] | add // 0),
+        output:    ([$u[].output_tokens // 0] | add // 0),
+        reasoning: ([$u[].reasoning_output_tokens // 0] | add // 0),
+        seconds: $secs, calls: $calls, thread_id: $tid }' "$events"
+}
+
+# --- rendering ----------------------------------------------------------------------------
+
+fmt_secs() { local s=$1; if [[ $s -ge 60 ]]; then echo "$((s / 60))m$((s % 60))s"; else echo "${s}s"; fi; }
+
+# render DIR ROUND — prints round ROUND's report (and saves it as round-N.md).
+render() {
+  local dir="$1" n="$2" ledger="$1/ledger.json" meta="$1/meta.json"
+  local verdict open chain sha max total_line round_line
+  max=$(jq -r .max_rounds "$meta")
+  sha=$(jq -r ".snapshots[\"$n\"]" "$meta")
+  verdict=$(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$ledger")
+  open=$(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$ledger")
+  chain=$(jq -r --argjson n "$n" '
+      . as $all
+      | [ .[] | select(.round == $n and .blocking and .status == "open" and .introduced_by != "")
+          | . as $f | ($all[] | select(.id == $f.introduced_by and .introduced_by != "")) as $p
+          | "\($f.id)<-\($p.id)<-\($p.introduced_by)" ]
+      | if length == 0 then "none" else join(",") end' "$ledger")
+  round_line=$(jq -r '"input=\(.input) cached=\(.cached) output=\(.output) reasoning=\(.reasoning) calls=\(.calls // "n/a")"' "$dir/usage-$n.json")
+  total_line=$(jq -s -r '"input=\(map(.input)|add) cached=\(map(.cached)|add) output=\(map(.output)|add)"' "$dir"/usage-*.json)
+  {
+    echo "# Codex $(jq -r .type "$meta") review, round $n of $max: $verdict"
+    echo
+    echo "Target: $(jq -r .desc "$meta")"
+    echo
+    jq -r '.summary' "$dir/round-$n.json"
+    if [[ $n -gt 1 ]]; then
+      echo
+      echo "## Earlier findings"
+      echo
+      jq -r --slurpfile led "$ledger" '
+        .prior[] | . as $p | ($led[0][] | select(.id == $p.id)) as $l
+        | "- **\($p.id)** \($l.status | ascii_upcase)\(if ($l.status != $p.status) and ($p.status != "open") then " (Codex proposed \($p.status); not applied)" else "" end): \($l.problem) — \($p.note)"' "$dir/round-$n.json" 2>/dev/null
+    fi
+    echo
+    echo "## New findings"
+    echo
+    jq -r --argjson n "$n" '
+      [ .[] | select(.round == $n) ] as $new
+      | if ($new | length) == 0 then "None." else
+          ($new | sort_by(if .blocking then 0 else 1 end, ({"critical":0,"high":1,"medium":2,"low":3}[.severity]))[]
+           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
+        end' "$ledger"
+    local deferred
+    deferred=$(jq -r '[ .[] | select(.blocking | not) ] | length' "$ledger")
+    if [[ $deferred -gt 0 ]]; then
+      echo
+      echo "Non-blocking findings so far: $deferred (all rounds; see ledger.json)."
+    fi
+    echo
+    echo "VERDICT: $verdict"
+    echo "ROUND: $n/$max"
+    echo "OPEN_BLOCKERS: $open"
+    echo "CHAIN: $chain"
+    echo "SNAPSHOT: sha256 $sha"
+    echo "TOKENS: round $round_line | total $total_line"
+    echo "TIME: round $(fmt_secs "$(jq -r .seconds "$dir/usage-$n.json")") | total $(fmt_secs "$(jq -s 'map(.seconds)|add' "$dir"/usage-*.json)")"
+    echo "REVIEW_ID: $(basename "$dir")"
+  } > "$dir/round-$n.md"
+  cat "$dir/round-$n.md"
+  echo "SAVED: $dir/round-$n.md"
+}
+
+# --- subcommands --------------------------------------------------------------------------
+
+default_base() {
+  local ref
+  ref="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" && { echo "$ref"; return; }
+  for ref in main master origin/main origin/master; do
+    git rev-parse --verify --quiet "$ref" >/dev/null && { echo "$ref"; return; }
+  done
+  return 1
+}
+
+start_review() {
+  TYPE="$1"; shift
+  SCOPE=""; DOC=""; SINCE=""; BASE=""; RANGE=""; FOCUS=""; PRESET=""; LEVEL=""; RULES_FILE=""
+  MODEL=""; EFFORT="medium"; BUDGET=6; MAX_ROUNDS=3
+  FILES=(); REFS=()
+  need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
+  set_scope() { [[ -z "$SCOPE" || "$SCOPE" == "$1" ]] || die "only one scope allowed (got --$SCOPE and --$1)"; SCOPE="$1"; }
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --doc)          set_scope doc; need_value "$@"; DOC="$2"; shift 2 ;;
+      --since)        need_value "$@"; SINCE="$2"; shift 2 ;;
+      --ref)          need_value "$@"; REFS+=("$2"); shift 2 ;;
+      --uncommitted|--staged|--last-commit) set_scope "${1#--}"; shift ;;
+      --branch)       set_scope branch; shift; if [[ $# -gt 0 && "$1" != --* ]]; then BASE="$1"; shift; fi ;;
+      --range)        set_scope range; need_value "$@"; RANGE="$2"; shift 2 ;;
+      --files)        set_scope files; shift
+                      while [[ $# -gt 0 && "$1" != --* ]]; do FILES+=("$1"); shift; done
+                      [[ ${#FILES[@]} -gt 0 ]] || die "--files needs at least one path" ;;
+      --focus)        need_value "$@"; FOCUS="$2"; shift 2 ;;
+      --preset)       need_value "$@"; PRESET="$(lower "$2")"; shift 2 ;;
+      --level)        need_value "$@"; LEVEL="$2"; shift 2 ;;
+      --rules)        need_value "$@"; RULES_FILE="$2"; shift 2 ;;
+      --max-rounds)   need_value "$@"; MAX_ROUNDS="$2"; shift 2 ;;
+      --budget)       need_value "$@"; BUDGET="$2"; shift 2 ;;
+      --model)        need_value "$@"; MODEL="$2"; shift 2 ;;
+      --effort)       need_value "$@"; EFFORT="$(lower "$2")"; shift 2 ;;
+      -h|--help)      usage ;;
+      *)              die "unknown argument '$1'" ;;
+    esac
+  done
+
+  case "$PRESET" in ""|security|architecture|api|test) ;; design) die "--preset design is now --preset api (codex-review design is for design docs)" ;; *) die "unknown preset '$PRESET' (security|architecture|api|test)" ;; esac
+  case "$EFFORT" in minimal|low|medium|high|xhigh) ;; *) die "unknown effort '$EFFORT' (minimal|low|medium|high|xhigh)" ;; esac
+  [[ "$MAX_ROUNDS" =~ ^[1-9][0-9]*$ ]] || die "--max-rounds must be a positive number"
+  [[ "$BUDGET" =~ ^[0-9]+$ ]] || die "--budget must be a number"
+
+  if [[ "$TYPE" == code ]]; then
+    [[ "$SCOPE" != doc ]] || die "--doc is for plan and design reviews"
+    [[ -z "$SINCE" && ${#REFS[@]} -eq 0 ]] || die "--since and --ref are for plan and design reviews"
+    [[ -n "$SCOPE" ]] || SCOPE=uncommitted
+  else
+    [[ "$SCOPE" == doc ]] || die "a $TYPE review needs --doc FILE${SCOPE:+ (got --$SCOPE)}"
+    [[ -f "$DOC" ]] || die "document not found: $DOC"
+    DOC="$(abspath "$DOC")"
+    is_text "$DOC" || die "$DOC is not a text file; export it to Markdown first"
+    if [[ "$TYPE" == design ]]; then
+      case "$(lower "$DOC")" in *.html|*.htm) die "a design review takes the handwritten doc (e.g. HANDOFF.md), never a generated .html mock" ;; esac
+    else
+      [[ -z "$SINCE" ]] || die "--since is for design reviews"
+    fi
+  fi
+  if [[ "$SCOPE" == last-commit || "$SCOPE" == range ]] && [[ $MAX_ROUNDS -gt 1 ]]; then
+    MAX_ROUNDS=1  # a fixed target can't change between rounds; use --branch to iterate
+  fi
+
+  need_tools; need_codex
+
+  # Resolve every path the caller gave against the directory they ran us from, before any cd.
+  local i
+  for i in ${FILES[@]+"${!FILES[@]}"}; do
+    [[ -e "${FILES[$i]}" ]] || die "path not found: ${FILES[$i]}"
+    if [[ -d "${FILES[$i]}" ]]; then FILES[$i]="$(cd "${FILES[$i]}" && pwd)"; else FILES[$i]="$(abspath "${FILES[$i]}")"; fi
+  done
+  for i in ${REFS[@]+"${!REFS[@]}"}; do
+    [[ -f "${REFS[$i]}" ]] || die "reference file not found: ${REFS[$i]}"
+    case "$(lower "${REFS[$i]}")" in *.html|*.htm) [[ "$TYPE" != design ]] || die "generated .html mocks are never sent to a design review (pass the HANDOFF doc instead)" ;; esac
+    REFS[$i]="$(abspath "${REFS[$i]}")"
+  done
+  if [[ -n "$RULES_FILE" ]]; then [[ -f "$RULES_FILE" ]] || die "rules file not found: $RULES_FILE"; RULES_FILE="$(abspath "$RULES_FILE")"; fi
+
+  # Work dir: the repo root (of the document or the first path), else that folder. Always absolute.
+  local probe_dir="$PWD"
+  [[ -n "$DOC" ]] && probe_dir="$(dirname "$DOC")"
+  if [[ "$SCOPE" == files ]]; then
+    if [[ -d "${FILES[0]}" ]]; then probe_dir="${FILES[0]}"; else probe_dir="$(dirname "${FILES[0]}")"; fi
+  fi
+  probe_dir="$(cd "$probe_dir" && pwd)"
+  if WORKDIR="$(cd "$probe_dir" && git rev-parse --show-toplevel 2>/dev/null)"; then IN_GIT=1
+  else
+    IN_GIT=0; WORKDIR="$probe_dir"
+    [[ "$TYPE" != code || "$SCOPE" == files ]] || die "not inside a git repository; use --files"
+  fi
+  cd "$WORKDIR" || die "cannot cd to $WORKDIR"
+  [[ -z "$SINCE" || $IN_GIT -eq 1 ]] || die "--since needs the document to be in a git repository"
+  if [[ "$SCOPE" == branch && -z "$BASE" ]]; then BASE="$(default_base)" || die "cannot detect a base branch; pass --branch BASE"; fi
+  if [[ -z "$RULES_FILE" && -f "$RULES_DIR/$(basename "$WORKDIR").md" ]]; then RULES_FILE="$RULES_DIR/$(basename "$WORKDIR").md"; fi
+
+  local desc
+  case "$SCOPE" in
+    doc)         desc="$TYPE document $(basename "$DOC")${SINCE:+ (changes since $SINCE)}" ;;
+    uncommitted) desc="uncommitted changes in $(basename "$WORKDIR")" ;;
+    staged)      desc="staged changes in $(basename "$WORKDIR")" ;;
+    branch)      desc="branch $(git rev-parse --abbrev-ref HEAD) vs $BASE" ;;
+    last-commit) desc="the last commit ($(git log -1 --format='%h %s'))" ;;
+    range)       desc="commit range $RANGE" ;;
+    files)       desc="${#FILES[@]} path(s) in $(basename "$WORKDIR")" ;;
+  esac
+
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")" || die "mktemp failed"
+  trap 'rm -rf "$WORK"' EXIT
+  local st="$WORK/state"; mkdir -p "$st"
+  capture "$st/snapshot-1.txt"
+  if ! grep -q '[^[:space:]]' "$st/snapshot-1.txt"; then
+    echo "codex-review: nothing to review for $desc." >&2; exit 3
+  fi
+
+  # --since frames round 1 only: the doc's plain git diff since REV (pinned to a commit). Follow-ups
+  # review the round-to-round delta, like every other scope.
+  local since_diff="$WORK/since.diff"
+  if [[ -n "$SINCE" ]]; then
+    SINCE="$(G rev-parse --verify --quiet "$SINCE^{commit}")" || die "unknown revision '$SINCE'"
+    G diff "$SINCE" --no-color --no-ext-diff -- "$DOC" > "$since_diff" || die "cannot diff $DOC against $SINCE"
+    if [[ ! -s "$since_diff" ]] && G ls-files --error-unmatch -- "$DOC" >/dev/null 2>&1; then
+      echo "codex-review: $(basename "$DOC") has no changes since $SINCE." >&2; exit 3
+    fi
+    [[ -s "$since_diff" ]] || echo "(the document is new: not tracked at $SINCE)" > "$since_diff"
+  fi
+
+  local name id
+  name="$(basename "${DOC:-$WORKDIR}")"; name="${name%.*}"
+  name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)"
+  id="$name-$TYPE-$(date +%Y%m%d-%H%M%S)-$$"
+
+  # The prompt: the stable instructions first (cache-friendly), then the target.
+  local prompt="$WORK/prompt.md"
+  INLINE_LEFT=$INLINE_LIMIT
+  {
+    common_prompt "$BUDGET"
+    echo
+    echo "# What to review"
+    echo
+    echo "Target: $desc"
+    echo "Repository root (your working directory): $WORKDIR"
+    local refs; refs="$(referenced_files "$st/snapshot-1.txt")"
+    if [[ -n "$refs" ]]; then
+      echo; echo "Files the target names (read only what you need to check a claim):"; echo "$refs" | sed 's/^/- /'
+    fi
+    if [[ -n "$SINCE" ]]; then
+      echo; echo "Review the change below (since $SINCE) in the context of the whole document that follows it."
+      echo; emit_block change_under_review "$since_diff"
+    fi
+    echo
+    emit_block review_target "$st/snapshot-1.txt"
+    for i in ${REFS[@]+"${!REFS[@]}"}; do
+      echo; echo "Reference (context only, not under review): ${REFS[$i]}"
+      emit_block reference "${REFS[$i]}"
+    done
+  } > "$prompt"
+
+  echo "codex-review: round 1 of $MAX_ROUNDS, $TYPE review of $desc (effort=$EFFORT, budget=$BUDGET${MODEL:+, model=$MODEL})..." >&2
+  run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
+  [[ $rc -eq 0 ]] || exit "$rc"
+
+  local tid; tid="$(jq -r 'select(.type=="thread.started") | .thread_id' "$WORK/events.jsonl" | head -1)"
+  cp "$WORK/out.json" "$st/round-1.json"
+  cp "$WORK/events.jsonl" "$st/events-1.jsonl"
+  usage_json "$WORK/events.jsonl" "$tid" "$RUN_SECONDS" > "$st/usage-1.json"
+  jq --argjson n 1 '[ .findings | to_entries[] | .value + { id: "R\($n)-\(.key + 1)", round: $n,
+        introduced_by: "", status: (if .value.blocking then "open" else "noted" end), response: "" } ]' \
+     "$st/round-1.json" > "$st/ledger.json"
+  jq -n --arg type "$TYPE" --arg scope "$SCOPE" --arg doc "$DOC" --arg since "$SINCE" --arg base "$BASE" \
+        --arg range "$RANGE" --arg focus "$FOCUS" --arg preset "$PRESET" --arg level "$LEVEL" \
+        --arg rules "$RULES_FILE" --arg model "$MODEL" --arg effort "$EFFORT" --arg workdir "$WORKDIR" \
+        --arg desc "$desc" --argjson in_git "$IN_GIT" --argjson max "$MAX_ROUNDS" --argjson budget "$BUDGET" \
+        --arg sha "$(sha256 "$st/snapshot-1.txt")" \
+        --argjson files "$(printf '%s\n' ${FILES[@]+"${FILES[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
+        --argjson refs "$(printf '%s\n' ${REFS[@]+"${REFS[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
+        '{type:$type, scope:$scope, doc:$doc, since:$since, base:$base, range:$range, files:$files, refs:$refs,
+          focus:$focus, preset:$preset, level:$level, rules:$rules, model:$model, effort:$effort, workdir:$workdir,
+          in_git:$in_git, desc:$desc, max_rounds:$max, budget:$budget, round:1, snapshots:{"1":$sha}}' > "$st/meta.json"
+  mkdir -p "$STATE_ROOT"
+  mv "$st" "$STATE_ROOT/$id" || die "cannot save the review state under $STATE_ROOT"
+  render "$STATE_ROOT/$id" 1
+  finish_code "$STATE_ROOT/$id" 1
+}
+
+# Exit 5 when the cap is reached with blockers open.
+finish_code() {
+  local dir="$1" n="$2"
+  if [[ $n -ge $(jq -r .max_rounds "$dir/meta.json") ]] && jq -e 'any(.[]; .blocking and .status=="open")' "$dir/ledger.json" >/dev/null; then
+    echo "codex-review: round cap reached with blockers open; report the verdict as it stands." >&2
+    exit 5
+  fi
+  exit 0
+}
+
+load_meta() {  # sets the globals start_review sets, from meta.json
+  local m="$1/meta.json"
+  [[ -f "$m" ]] || die "no review state in $1"
+  TYPE=$(jq -r .type "$m"); SCOPE=$(jq -r .scope "$m"); DOC=$(jq -r .doc "$m"); SINCE=$(jq -r .since "$m")
+  BASE=$(jq -r .base "$m"); RANGE=$(jq -r .range "$m"); FOCUS=$(jq -r .focus "$m"); PRESET=$(jq -r .preset "$m")
+  LEVEL=$(jq -r .level "$m"); RULES_FILE=$(jq -r .rules "$m"); MODEL=$(jq -r .model "$m"); EFFORT=$(jq -r .effort "$m")
+  WORKDIR=$(jq -r .workdir "$m"); IN_GIT=$(jq -r .in_git "$m"); MAX_ROUNDS=$(jq -r .max_rounds "$m")
+  FILES=(); while IFS= read -r f; do [[ -n "$f" ]] && FILES+=("$f"); done < <(jq -r '.files[]' "$m")
+}
+
+resolve_id() {
+  local id="${1%/}"
+  if [[ -d "$id" && -f "$id/meta.json" ]]; then echo "$(abspath "$id")"; return; fi
+  [[ -d "$STATE_ROOT/$id" ]] || die "no review '$id' under $STATE_ROOT (run \`codex-review status\` to list them)"
+  echo "$STATE_ROOT/$id"
+}
+
+again_review() {
+  [[ $# -ge 1 ]] || die "usage: codex-review again ID --response FILE"
+  local dir response=""; dir="$(resolve_id "$1")"; shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --response) [[ $# -ge 2 ]] || die "--response needs a file"; response="$2"; shift 2 ;;
+      *) die "unknown argument '$1'" ;;
+    esac
+  done
+  [[ -n "$response" && -f "$response" ]] || die "again needs --response FILE (one line per ledger item: 'R1-2: fixed: ...')"
+  need_tools; need_codex
+  load_meta "$dir"
+  local prev n; prev=$(jq -r .round "$dir/meta.json"); n=$((prev + 1))
+  if [[ $prev -ge $MAX_ROUNDS ]]; then
+    echo "codex-review: this review already used its $MAX_ROUNDS round(s); its verdict stands." >&2
+    [[ "$SCOPE" == last-commit || "$SCOPE" == range ]] && echo "codex-review: a fixed target is single-round; start a --branch or --uncommitted review instead." >&2
+    finish_code "$dir" "$prev"
+  fi
+  cd "$WORKDIR" || die "cannot cd to $WORKDIR"
+
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")" || die "mktemp failed"
+  trap 'rm -rf "$WORK"' EXIT
+
+  # The host's responses, parsed against the ledger.
+  local resp="$WORK/responses.json"
+  jq -R -n '[ inputs
+      | capture("^[\\s*-]*\\**(?<id>R[0-9]+-[0-9]+)\\**\\s*[:-]?\\s*(?<kind>fixed|declined|deferred)\\b\\s*[:-]?\\s*(?<note>.*)$"; "i")?
+      | .kind |= ascii_downcase ]' "$response" > "$resp"
+  jq -r --slurpfile led "$dir/ledger.json" '.[] | select(.id as $i | ($led[0] | map(.id) | index($i)) == null) | .id' "$resp" \
+    | while IFS= read -r bad; do warn "response names an unknown finding '$bad'; ignored"; done
+  local ledger="$WORK/ledger.json"
+  jq --slurpfile r "$resp" 'map(. as $f | ($r[0] | map(select(.id == $f.id)) | last) as $x
+       | if $x then .response = "\($x.kind): \($x.note)" else . end)' "$dir/ledger.json" > "$ledger"
+
+  # Capture the target again; refuse when nothing changed and nothing was declined or deferred.
+  local snap="$WORK/snapshot-$n.txt" prevsnap="$dir/snapshot-$prev.txt"
+  capture "$snap"
+  if cmp -s "$snap" "$prevsnap" && ! jq -e 'any(.[]; .kind == "declined" or .kind == "deferred")' "$resp" >/dev/null; then
+    echo "codex-review: nothing changed since round $prev and no finding was declined or deferred." >&2
+    [[ "$SCOPE" == staged ]] && echo "codex-review: this is a --staged review; stage the fixes first." >&2
+    exit 3
+  fi
+  local delta="$WORK/delta.diff"
+  diff -u --label "round-$prev" --label "round-$n" "$prevsnap" "$snap" > "$delta"
+  [[ -s "$delta" ]] || echo "(no change to the target; the author declined or deferred findings)" > "$delta"
+
+  local items="$WORK/ledger-items.md"
+  jq -r '.[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted"))
+         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
+  local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted")) | .id ]' "$ledger")"
+
+  local prompt="$WORK/prompt.md"
+  INLINE_LEFT=$INLINE_LIMIT
+  {
+    common_prompt "$FOLLOWUP_BUDGET"
+    echo
+    sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" "$PROMPTS/followup.md"
+    echo
+    echo "# The ledger"
+    echo
+    cat "$items"
+    echo
+    echo "# What to review"
+    echo
+    echo "Target: $(jq -r .desc "$dir/meta.json")"
+    echo "Repository root (your working directory): $WORKDIR"
+    echo
+    emit_block delta "$delta"
+    echo
+    emit_block current_version "$snap"
+  } > "$prompt"
+
+  echo "codex-review: round $n of $MAX_ROUNDS, $(jq length <<<"$sent") ledger item(s) (effort=$EFFORT, budget=$FOLLOWUP_BUDGET)..." >&2
+  run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
+  [[ $rc -eq 0 ]] || exit "$rc"
+
+  # Apply: an item's status changes only through a single, valid prior entry for an item we sent.
+  local tid; tid="$(jq -r 'select(.type=="thread.started") | .thread_id' "$WORK/events.jsonl" | head -1)"
+  jq --argjson sent "$sent" '
+      [ .prior[] | select(.id as $i | $sent | index($i)) ] | group_by(.id)
+      | map(select(length == 1) | .[0]) | map({ (.id): .status }) | add // {}' "$WORK/out.json" > "$WORK/status.json"
+  jq -r '.prior | map(.id) | group_by(.) | map(select(length > 1) | .[0]) | .[]' "$WORK/out.json" 2>/dev/null \
+    | while IFS= read -r d; do warn "Codex reported $d more than once; it stays open"; done
+  jq --argjson n "$n" --slurpfile st "$WORK/status.json" --slurpfile out "$WORK/out.json" '
+      (map(.id)) as $ids
+      | map(($st[0][.id]) as $new
+            | if $new == null then .
+              elif $new == "open" then .status = (if .blocking then "open" else "noted" end)
+              elif $new == "accepted" and ((.response | test("^(declined|deferred)")) | not) then .
+              else .status = $new end)
+      + [ $out[0].findings | to_entries[] | .value + { id: "R\($n)-\(.key + 1)", round: $n,
+            introduced_by: (if (.value.introduced_by as $x | $ids | index($x)) then .value.introduced_by else "" end),
+            status: (if .value.blocking then "open" else "noted" end), response: "" } ]' \
+     "$ledger" > "$WORK/ledger.next.json"
+
+  cp "$WORK/out.json" "$dir/round-$n.json.tmp"
+  cp "$WORK/events.jsonl" "$dir/events-$n.jsonl.tmp"
+  usage_json "$WORK/events.jsonl" "$tid" "$RUN_SECONDS" > "$dir/usage-$n.json.tmp"
+  cp "$snap" "$dir/snapshot-$n.txt.tmp"
+  cp "$WORK/ledger.next.json" "$dir/ledger.json.tmp"
+  jq --argjson n "$n" --arg sha "$(sha256 "$snap")" '.round = $n | .snapshots[($n|tostring)] = $sha' "$dir/meta.json" > "$dir/meta.json.tmp"
+  local f
+  for f in round-$n.json events-$n.jsonl usage-$n.json snapshot-$n.txt ledger.json meta.json; do mv "$dir/$f.tmp" "$dir/$f"; done
+  render "$dir" "$n"
+  finish_code "$dir" "$n"
+}
+
+status_review() {
+  need_tools
+  if [[ $# -eq 0 ]]; then
+    [[ -d "$STATE_ROOT" ]] || { echo "No reviews under $STATE_ROOT."; exit 0; }
+    local d
+    for d in $(ls -1t "$STATE_ROOT" 2>/dev/null | head -15); do
+      [[ -f "$STATE_ROOT/$d/meta.json" ]] || continue
+      printf '%s  round %s/%s  %s  %s\n' "$d" "$(jq -r .round "$STATE_ROOT/$d/meta.json")" \
+        "$(jq -r .max_rounds "$STATE_ROOT/$d/meta.json")" \
+        "$(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$STATE_ROOT/$d/ledger.json")" \
+        "$(jq -r .desc "$STATE_ROOT/$d/meta.json")"
+    done
+    exit 0
+  fi
+  local dir; dir="$(resolve_id "$1")"
+  load_meta "$dir"
+  local n; n=$(jq -r .round "$dir/meta.json")
+  echo "Review $(basename "$dir"): $(jq -r .desc "$dir/meta.json")"
+  echo
+  printf '%-6s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round new_block input cached uncached output reasoning calls time
+  local i
+  for ((i = 1; i <= n; i++)); do
+    jq -r --argjson i "$i" --slurpfile led "$dir/ledger.json" '
+      "\($i)|\([$led[0][] | select(.round == $i and .blocking)] | length)|\(.input)|\(.cached)|\(.input - .cached)|\(.output)|\(.reasoning)|\(.calls // "n/a")|\(.seconds)s"' \
+      "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9 }'
+  done
+  jq -s -r '"total  -         \(map(.input)|add)  \(map(.cached)|add)  \(map(.input - .cached)|add)  \(map(.output)|add)  \(if all(.[]; .calls != null) then (map(.calls)|add) else "n/a" end)  \(map(.seconds)|add)s   (reasoning \(map(.reasoning)|add))"' "$dir"/usage-*.json
+  echo
+  echo "VERDICT: $(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$dir/ledger.json")"
+  echo "OPEN_BLOCKERS: $(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
+  echo "NON_BLOCKING: $(jq -r '[.[] | select(.blocking | not) | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
+  # Has the target moved since the last reviewed round?
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")" || exit 0
+  trap 'rm -rf "$WORK"' EXIT
+  if (cd "$WORKDIR" 2>/dev/null && capture "$WORK/now.txt") 2>/dev/null; then
+    if [[ "$(sha256 "$WORK/now.txt")" != "$(jq -r ".snapshots[\"$n\"]" "$dir/meta.json")" ]]; then
+      echo "NOTE: the target has changed since round $n was reviewed; that verdict is for snapshot $(jq -r ".snapshots[\"$n\"]" "$dir/meta.json" | cut -c1-12)."
+    fi
+  else
+    echo "NOTE: could not capture the target again, so whether it changed since round $n is unknown."
+  fi
+}
+
+# --- main ---------------------------------------------------------------------------------
+
+[[ $# -ge 1 ]] || usage
+CMD="$1"; shift
+case "$CMD" in
+  plan|design|code) start_review "$CMD" "$@" ;;
+  again)            again_review "$@" ;;
+  status)           status_review "$@" ;;
+  -h|--help|help)   usage ;;
+  *)                die "unknown command '$CMD' (plan|design|code|again|status)" ;;
+esac

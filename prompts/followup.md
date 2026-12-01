@@ -1,0 +1,21 @@
+# This is a follow-up round
+
+This is round {{ROUND}} of at most {{MAX_ROUNDS}}. You have not seen earlier rounds; everything you need is below:
+
+- **The ledger**: the open findings from earlier rounds, each with the author's response (`fixed`, `declined: why`,
+  `deferred: why`, or no response).
+- **The delta**: a unified diff of what changed since the last round.
+- **The current version** in full, for context.
+
+Your task, in this order:
+
+1. For **every ledger item**, add an entry to `prior`:
+   - `resolved`: the delta fixes it (check the actual text, not the claim).
+   - `accepted`: the author declined or deferred it, and the reason holds under the blocking bar (for example, it
+     is an edge case, out of scope, or an implementation detail settled later).
+   - `open`: still a problem. Say why in `note`.
+2. Review **only the changed text and what it affects** for new problems, with the same blocking bar as round 1.
+   For each new finding, set `origin` and, when a fix introduced it, `introduced_by` to that ledger id. Do not
+   re-survey parts of the work the delta didn't touch.
+3. Never repeat a ledger item as a new finding. Don't re-raise a declined point unless the author's reason is wrong
+   on the facts; then mark it `open` and give the evidence.
