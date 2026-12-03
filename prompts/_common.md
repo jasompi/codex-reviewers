@@ -53,6 +53,6 @@ Severity and blocking are separate: a blocking finding is usually critical or hi
 # Output
 
 Answer with the JSON object the output schema describes, and nothing else. Keep every string short: `problem` and
-`fix` one or two sentences, `failure_scenario` one sentence. Round 1: be exhaustive about BLOCKING problems now,
-because later rounds only verify fixes and check what the fixes changed. Put each problem in one finding; don't list
-every symptom of it separately.
+`fix` one or two sentences, `failure_scenario` one sentence. In round 1, or any round the instructions below call
+a full review, be exhaustive about BLOCKING problems now: the rounds between full reviews only verify fixes and
+check what the fixes changed. Put each problem in one finding; don't list every symptom of it separately.

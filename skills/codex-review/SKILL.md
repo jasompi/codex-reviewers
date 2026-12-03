@@ -20,7 +20,9 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 
 - The script inlines the target and gives Codex a command budget. **Don't hand-write `codex exec` calls**, and never
   `codex exec resume`.
-- Follow-ups are fresh sessions that see only the current version, the delta and the ledger.
+- Follow-ups are fresh sessions that see only the current version, the delta and the ledger. Most check only the
+  fixes and what they changed; a **full round** (round 3 by default) also re-reviews the whole current version, to
+  catch what round 1 missed.
 - One blocking bar for every round: a concrete failure in normal use, or a broken stated invariant.
 - **Fix rules (yours).** These matter as much as the prompts:
   1. Spell every fix out completely. A vague fix ("add a guard", "handle the race") is what the next round probes.
@@ -43,8 +45,9 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 - Add `--focus "…"` for the user's specific worry.
 - Add `--preset security|architecture|api|test` for a focus area.
 - Add `--level "…"` to set strictness (e.g. "dev tool: only normal use matters").
-- Add `--max-rounds N` when the user names a cap. The default is 3: the user's cap is firm.
-- Pass `--model` or `--effort` only when asked (the default effort is `medium`).
+- Add `--max-rounds N` when the user names a cap. The default is 5: the user's cap is firm.
+- Add `--full-rounds LIST` only when asked (default `1,3`; `--full-rounds 1` means no extra full round).
+- Pass `--model` or `--effort` only when asked (by default both come from the user's Codex config).
 
 ## 2. Run it
 
@@ -59,6 +62,7 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 The output ends with these lines:
 - `VERDICT` (`APPROVE` iff no blocker is open; the script computes it);
 - `ROUND n/max`;
+- `NEXT_ROUND` (`follow-up`, `full` or `none`);
 - `OPEN_BLOCKERS`;
 - `CHAIN`;
 - `SNAPSHOT`;
@@ -98,9 +102,12 @@ Exit codes:
      R1-4: deferred: <where it will be handled, e.g. the phase plan>
      ```
    - run `codex-review again <REVIEW_ID> --response <file>`. Put the response file in the scratchpad, not the repo.
+     When `NEXT_ROUND` is `full`, tell the user the next round re-reviews everything and costs about as much as
+     round 1.
 
 A `fixed` claim keeps a blocker open until Codex verifies it. A decline is accepted only if its reason holds under the
-blocking bar.
+blocking bar. A new blocker marked "missed earlier" (usually from a full round) is in text that hasn't changed: it is a real
+finding round 1 missed, not a moving target, so handle it like a round-1 finding.
 
 ## 5. Report
 

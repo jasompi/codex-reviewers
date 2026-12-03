@@ -24,10 +24,12 @@
 #                --level TEXT              how strict to be, e.g. "dev tool: normal use only"
 #                --rules FILE              project review rules (exactly this file; the default lookup
 #                                          is ~/.config/codex-reviewers/<repo>.md, never the checkout)
-#                --max-rounds N            default 3
-#                --budget N                shell commands Codex may run in round 1 (default 6)
+#                --max-rounds N            default 5
+#                --full-rounds LIST        rounds that re-review everything, e.g. 1,3 (default 1,3;
+#                                          round 1 always does; the others check fixes and the delta)
+#                --budget N                shell commands Codex may run in a full round (default 6)
 #                --model M                 a Codex model id (default: Codex's configured one)
-#                --effort E                minimal|low|medium|high|xhigh (default medium)
+#                --effort E                minimal|low|medium|high|xhigh (default: Codex's configured one)
 #
 #   again --response FILE: one line per ledger item,
 #                "R1-2: fixed: <what changed>" | "R1-3: declined: <why>" | "R1-4: deferred: <why>"
@@ -35,7 +37,7 @@
 # Environment:
 #   CODEX_REVIEW_DIR            state directory (default: $TMPDIR/codex-reviews)
 #   CODEX_REVIEW_TIMEOUT        per round, e.g. 900, 900s or 15m (default 15m)
-#   CODEX_REVIEW_FOLLOWUP_BUDGET  shell commands in follow-up rounds (default 3)
+#   CODEX_REVIEW_FOLLOWUP_BUDGET  shell commands in the other follow-up rounds (default 3)
 #   CODEX_REVIEW_INLINE_LIMIT   bytes inlined into the prompt before pointing at a file (default 150000)
 #   CODEX_REVIEW_RULES_DIR      user-level rules, <dir>/<repo name>.md (default ~/.config/codex-reviewers)
 #   CODEX_BIN                   the codex binary (default: codex)
@@ -228,8 +230,9 @@ common_prompt() {  # $1 = budget
 # Sets RUN_SECONDS. Returns 0, 6 (credits), 124 (timeout) or 1.
 run_codex() {
   local prompt="$1" out="$2" events="$3" err="$4" secs cpid wpid status start flag="$WORK/timed-out"
-  local args=(exec --json --sandbox read-only -C "$WORKDIR" -c "model_reasoning_effort=$EFFORT"
+  local args=(exec --json --sandbox read-only -C "$WORKDIR"
               -c 'web_search="disabled"' --output-schema "$SCHEMA" -o "$out")
+  [[ -n "$EFFORT" ]] && args+=(-c "model_reasoning_effort=$EFFORT")
   [[ $IN_GIT -eq 1 ]] || args+=(--skip-git-repo-check)
   [[ -n "$MODEL" ]] && args+=(-m "$MODEL")
   args+=(-)
@@ -309,6 +312,9 @@ usage_json() {
 
 fmt_secs() { local s=$1; if [[ $s -ge 60 ]]; then echo "$((s / 60))m$((s % 60))s"; else echo "${s}s"; fi; }
 
+# is_full_round_in META N — like is_full_round, straight from a review's meta.json.
+is_full_round_in() { jq -e --argjson n "$2" 'any((.full_rounds // [1])[]; . == $n)' "$1" >/dev/null; }
+
 # render DIR ROUND — prints round ROUND's report (and saves it as round-N.md).
 render() {
   local dir="$1" n="$2" ledger="$1/ledger.json" meta="$1/meta.json"
@@ -326,7 +332,7 @@ render() {
   round_line=$(jq -r '"input=\(.input) cached=\(.cached) output=\(.output) reasoning=\(.reasoning) calls=\(.calls // "n/a")"' "$dir/usage-$n.json")
   total_line=$(jq -s -r '"input=\(map(.input)|add) cached=\(map(.cached)|add) output=\(map(.output)|add)"' "$dir"/usage-*.json)
   {
-    echo "# Codex $(jq -r .type "$meta") review, round $n of $max: $verdict"
+    echo "# Codex $(jq -r .type "$meta") review, round $n of $max$(is_full_round_in "$meta" "$n" && [[ $n -gt 1 ]] && echo " (full review)"): $verdict"
     echo
     echo "Target: $(jq -r .desc "$meta")"
     echo
@@ -346,7 +352,7 @@ render() {
       [ .[] | select(.round == $n) ] as $new
       | if ($new | length) == 0 then "None." else
           ($new | sort_by(if .blocking then 0 else 1 end, ({"critical":0,"high":1,"medium":2,"low":3}[.severity]))[]
-           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
+           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" elif .origin == "missed_earlier" and .round > 1 then ", missed earlier" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
         end' "$ledger"
     local deferred
     deferred=$(jq -r '[ .[] | select(.blocking | not) ] | length' "$ledger")
@@ -357,6 +363,7 @@ render() {
     echo
     echo "VERDICT: $verdict"
     echo "ROUND: $n/$max"
+    echo "NEXT_ROUND: $(if [[ $n -ge $max ]]; then echo none; elif is_full_round_in "$meta" $((n + 1)); then echo full; else echo follow-up; fi)"
     echo "OPEN_BLOCKERS: $open"
     echo "CHAIN: $chain"
     echo "SNAPSHOT: sha256 $sha"
@@ -382,7 +389,7 @@ default_base() {
 start_review() {
   TYPE="$1"; shift
   SCOPE=""; DOC=""; SINCE=""; BASE=""; RANGE=""; FOCUS=""; PRESET=""; LEVEL=""; RULES_FILE=""
-  MODEL=""; EFFORT="medium"; BUDGET=6; MAX_ROUNDS=3
+  MODEL=""; EFFORT=""; BUDGET=6; MAX_ROUNDS=5; FULL_ROUNDS="1,3"
   FILES=(); REFS=()
   need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
   set_scope() { [[ -z "$SCOPE" || "$SCOPE" == "$1" ]] || die "only one scope allowed (got --$SCOPE and --$1)"; SCOPE="$1"; }
@@ -402,6 +409,7 @@ start_review() {
       --level)        need_value "$@"; LEVEL="$2"; shift 2 ;;
       --rules)        need_value "$@"; RULES_FILE="$2"; shift 2 ;;
       --max-rounds)   need_value "$@"; MAX_ROUNDS="$2"; shift 2 ;;
+      --full-rounds)  need_value "$@"; FULL_ROUNDS="${2// /}"; shift 2 ;;
       --budget)       need_value "$@"; BUDGET="$2"; shift 2 ;;
       --model)        need_value "$@"; MODEL="$2"; shift 2 ;;
       --effort)       need_value "$@"; EFFORT="$(lower "$2")"; shift 2 ;;
@@ -411,9 +419,11 @@ start_review() {
   done
 
   case "$PRESET" in ""|security|architecture|api|test) ;; design) die "--preset design is now --preset api (codex-review design is for design docs)" ;; *) die "unknown preset '$PRESET' (security|architecture|api|test)" ;; esac
-  case "$EFFORT" in minimal|low|medium|high|xhigh) ;; *) die "unknown effort '$EFFORT' (minimal|low|medium|high|xhigh)" ;; esac
+  case "$EFFORT" in ""|minimal|low|medium|high|xhigh) ;; *) die "unknown effort '$EFFORT' (minimal|low|medium|high|xhigh)" ;; esac
   [[ "$MAX_ROUNDS" =~ ^[1-9][0-9]*$ ]] || die "--max-rounds must be a positive number"
   [[ "$BUDGET" =~ ^[0-9]+$ ]] || die "--budget must be a number"
+  [[ "$FULL_ROUNDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "--full-rounds takes round numbers separated by commas, e.g. 1,3"
+  FULL_ROUNDS="$(jq -c -n --arg s "$FULL_ROUNDS" '$s | split(",") | map(tonumber) + [1] | unique')"  # round 1 is always full
 
   if [[ "$TYPE" == code ]]; then
     [[ "$SCOPE" != doc ]] || die "--doc is for plan and design reviews"
@@ -528,7 +538,7 @@ start_review() {
     done
   } > "$prompt"
 
-  echo "codex-review: round 1 of $MAX_ROUNDS, $TYPE review of $desc (effort=$EFFORT, budget=$BUDGET${MODEL:+, model=$MODEL})..." >&2
+  echo "codex-review: round 1 of $MAX_ROUNDS, $TYPE review of $desc (effort=${EFFORT:-codex default}, budget=$BUDGET${MODEL:+, model=$MODEL})..." >&2
   run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
   [[ $rc -eq 0 ]] || exit "$rc"
 
@@ -543,12 +553,13 @@ start_review() {
         --arg range "$RANGE" --arg focus "$FOCUS" --arg preset "$PRESET" --arg level "$LEVEL" \
         --arg rules "$RULES_FILE" --arg model "$MODEL" --arg effort "$EFFORT" --arg workdir "$WORKDIR" \
         --arg desc "$desc" --argjson in_git "$IN_GIT" --argjson max "$MAX_ROUNDS" --argjson budget "$BUDGET" \
-        --arg sha "$(sha256 "$st/snapshot-1.txt")" \
+        --arg sha "$(sha256 "$st/snapshot-1.txt")" --argjson full "$FULL_ROUNDS" \
         --argjson files "$(printf '%s\n' ${FILES[@]+"${FILES[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
         --argjson refs "$(printf '%s\n' ${REFS[@]+"${REFS[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
         '{type:$type, scope:$scope, doc:$doc, since:$since, base:$base, range:$range, files:$files, refs:$refs,
           focus:$focus, preset:$preset, level:$level, rules:$rules, model:$model, effort:$effort, workdir:$workdir,
-          in_git:$in_git, desc:$desc, max_rounds:$max, budget:$budget, round:1, snapshots:{"1":$sha}}' > "$st/meta.json"
+          in_git:$in_git, desc:$desc, max_rounds:$max, full_rounds:$full, budget:$budget, round:1,
+          snapshots:{"1":$sha}}' > "$st/meta.json"
   mkdir -p "$STATE_ROOT"
   mv "$st" "$STATE_ROOT/$id" || die "cannot save the review state under $STATE_ROOT"
   render "$STATE_ROOT/$id" 1
@@ -572,8 +583,13 @@ load_meta() {  # sets the globals start_review sets, from meta.json
   BASE=$(jq -r .base "$m"); RANGE=$(jq -r .range "$m"); FOCUS=$(jq -r .focus "$m"); PRESET=$(jq -r .preset "$m")
   LEVEL=$(jq -r .level "$m"); RULES_FILE=$(jq -r .rules "$m"); MODEL=$(jq -r .model "$m"); EFFORT=$(jq -r .effort "$m")
   WORKDIR=$(jq -r .workdir "$m"); IN_GIT=$(jq -r .in_git "$m"); MAX_ROUNDS=$(jq -r .max_rounds "$m")
+  BUDGET=$(jq -r '.budget // 6' "$m"); FULL_ROUNDS=$(jq -c '.full_rounds // [1]' "$m")  # older reviews: round 1 only
   FILES=(); while IFS= read -r f; do [[ -n "$f" ]] && FILES+=("$f"); done < <(jq -r '.files[]' "$m")
+  REFS=(); while IFS= read -r f; do [[ -n "$f" ]] && REFS+=("$f"); done < <(jq -r '(.refs // [])[]' "$m")
 }
+
+# is_full_round N — true when round N re-reviews the whole target (needs load_meta).
+is_full_round() { jq -e -n --argjson f "$FULL_ROUNDS" --argjson n "$1" 'any($f[]; . == $n)' >/dev/null; }
 
 resolve_id() {
   local id="${1%/}"
@@ -633,28 +649,52 @@ again_review() {
          | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
   local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted")) | .id ]' "$ledger")"
 
+  # A full round re-reviews the whole target with round 1's budget, and is told what is already settled.
+  local full=0 budget=$FOLLOWUP_BUDGET kind="follow-up" round_prompt="followup.md" i
+  if is_full_round "$n"; then full=1; budget=$BUDGET; kind="full review"; round_prompt="full.md"; fi
+
   local prompt="$WORK/prompt.md"
   INLINE_LEFT=$INLINE_LIMIT
   {
-    common_prompt "$FOLLOWUP_BUDGET"
+    common_prompt "$budget"
     echo
-    sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" "$PROMPTS/followup.md"
+    sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" "$PROMPTS/$round_prompt"
     echo
     echo "# The ledger"
     echo
-    cat "$items"
+    if [[ -s "$items" ]]; then cat "$items"; else echo "(no open findings)"; fi
+    if [[ $full -eq 1 ]]; then
+      echo
+      echo "# Already settled (never report these again)"
+      echo
+      jq -r --argjson sent "$sent" '[ .[] | select(.id as $i | $sent | index($i) | not) ]
+        | if length == 0 then "(none)" else .[] | "- **\(.id)** (\(.status)) [`\(.location)`]: \(.problem)" end' "$ledger"
+    fi
     echo
     echo "# What to review"
     echo
     echo "Target: $(jq -r .desc "$dir/meta.json")"
     echo "Repository root (your working directory): $WORKDIR"
+    if [[ $full -eq 1 ]]; then
+      local refs; refs="$(referenced_files "$snap")"
+      if [[ -n "$refs" ]]; then
+        echo; echo "Files the target names (read only what you need to check a claim):"; echo "$refs" | sed 's/^/- /'
+      fi
+    fi
     echo
     emit_block delta "$delta"
     echo
     emit_block current_version "$snap"
+    if [[ $full -eq 1 ]]; then
+      for i in ${REFS[@]+"${!REFS[@]}"}; do
+        [[ -f "${REFS[$i]}" ]] || continue
+        echo; echo "Reference (context only, not under review): ${REFS[$i]}"
+        emit_block reference "${REFS[$i]}"
+      done
+    fi
   } > "$prompt"
 
-  echo "codex-review: round $n of $MAX_ROUNDS, $(jq length <<<"$sent") ledger item(s) (effort=$EFFORT, budget=$FOLLOWUP_BUDGET)..." >&2
+  echo "codex-review: round $n of $MAX_ROUNDS ($kind), $(jq length <<<"$sent") ledger item(s) (effort=${EFFORT:-codex default}, budget=$budget)..." >&2
   run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
   [[ $rc -eq 0 ]] || exit "$rc"
 
@@ -708,14 +748,14 @@ status_review() {
   local n; n=$(jq -r .round "$dir/meta.json")
   echo "Review $(basename "$dir"): $(jq -r .desc "$dir/meta.json")"
   echo
-  printf '%-6s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round new_block input cached uncached output reasoning calls time
+  printf '%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round kind new_block input cached uncached output reasoning calls time
   local i
   for ((i = 1; i <= n; i++)); do
-    jq -r --argjson i "$i" --slurpfile led "$dir/ledger.json" '
-      "\($i)|\([$led[0][] | select(.round == $i and .blocking)] | length)|\(.input)|\(.cached)|\(.input - .cached)|\(.output)|\(.reasoning)|\(.calls // "n/a")|\(.seconds)s"' \
-      "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9 }'
+    jq -r --argjson i "$i" --arg kind "$(if is_full_round "$i"; then echo full; else echo follow-up; fi)" --slurpfile led "$dir/ledger.json" '
+      "\($i)|\($kind)|\([$led[0][] | select(.round == $i and .blocking)] | length)|\(.input)|\(.cached)|\(.input - .cached)|\(.output)|\(.reasoning)|\(.calls // "n/a")|\(.seconds)s"' \
+      "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 }'
   done
-  jq -s -r '"total  -         \(map(.input)|add)  \(map(.cached)|add)  \(map(.input - .cached)|add)  \(map(.output)|add)  \(if all(.[]; .calls != null) then (map(.calls)|add) else "n/a" end)  \(map(.seconds)|add)s   (reasoning \(map(.reasoning)|add))"' "$dir"/usage-*.json
+  jq -s -r '"total  -          -         \(map(.input)|add)  \(map(.cached)|add)  \(map(.input - .cached)|add)  \(map(.output)|add)  \(if all(.[]; .calls != null) then (map(.calls)|add) else "n/a" end)  \(map(.seconds)|add)s   (reasoning \(map(.reasoning)|add))"' "$dir"/usage-*.json
   echo
   echo "VERDICT: $(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$dir/ledger.json")"
   echo "OPEN_BLOCKERS: $(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"

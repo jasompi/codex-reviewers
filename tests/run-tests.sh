@@ -52,6 +52,8 @@ run;                       check "no args is a usage error" test "$RC" -eq 2
 run bogus;                 check "unknown command is a usage error" test "$RC" -eq 2
 run plan;                  check "plan without --doc is refused" test "$RC" -eq 2
 run code --preset design;  check "--preset design points to api" grep -q 'preset api' <<<"$OUT"
+run code --full-rounds 1,x; check "a bad --full-rounds is a usage error" test "$RC" -eq 2
+run code --full-rounds 0;  check "--full-rounds 0 is a usage error" test "$RC" -eq 2
 
 # --- plan outside git; review section stripped; work dir ----------------------------------
 
@@ -64,8 +66,11 @@ check "no findings is APPROVE" grep -q '^VERDICT: APPROVE' <<<"$OUT"
 check "outside git passes --skip-git-repo-check" grep -qx -- '--skip-git-repo-check' <(args_of)
 check "the review section is stripped" bash -c '! grep -q SECRET-REVIEW-TEXT "$1" && grep -q "Do the thing" "$1"' _ "$MOCK_STATE/prompt-1"
 check "web search off and read-only" bash -c 'grep -qx "web_search=\"disabled\"" "$1" && grep -qx read-only "$1"' _ "$MOCK_STATE/args-1"
-check "effort defaults to medium" grep -qx 'model_reasoning_effort=medium' <(args_of)
+check "effort is left to Codex's config by default" bash -c '! grep -q model_reasoning_effort "$1"' _ "$MOCK_STATE/args-1"
+run plan --doc "$P" --effort HIGH
+check "--effort is passed to Codex" grep -qx 'model_reasoning_effort=high' <(args_of)
 check "round-1 budget is 6" grep -q 'at most 6 shell commands' <(prompt_of)
+check "round cap defaults to 5" grep -q 'round 1 of 5,' <<<"$OUT"
 
 (unset TMPDIR CODEX_REVIEW_DIR; export MOCK_STATE="$T/mock-tmpdir"; out="$("$SCRIPT" plan --doc "$P" 2>&1)"; rc=$?
  id="$(sed -n 's/^REVIEW_ID: //p' <<<"$out")"; [[ -n "$id" ]] && rm -rf "/tmp/codex-reviews/$id"; [[ $rc -eq 0 && "$out" == *"SAVED: /tmp/codex-reviews/"* ]])
@@ -160,12 +165,14 @@ answers "$T/ans-loop" \
   "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true),$(finding false)]}" \
   '{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"still wrong"}],"findings":[]}' \
   '{"summary":"s","prior":[{"id":"R1-1","status":"resolved","note":"ok"}],"findings":[]}'
-run code
+run code --max-rounds 3
 ID="$(review_id)"
 check "a blocking finding is REQUEST_CHANGES" grep -q '^VERDICT: REQUEST_CHANGES' <<<"$OUT"
 check "open blockers are listed" grep -q '^OPEN_BLOCKERS: R1-1$' <<<"$OUT"
 check "round 1 of 3 exits 0" test "$RC" -eq 0
 check "tokens are reported" grep -q '^TOKENS: round input=1000 cached=600 output=50 reasoning=10 calls=2' <<<"$OUT"
+check "full rounds default to 1 and 3" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$ID/meta.json")" = '[1,3]'
+check "round 1 says the next round is a follow-up" grep -q '^NEXT_ROUND: follow-up$' <<<"$OUT"
 
 echo "R1-1: fixed: changed it" > "$T/resp1"
 run_more again "$ID" --response "$T/resp1"
@@ -178,17 +185,52 @@ check "follow-up budget is 3" grep -q 'at most 3 shell commands' <(prompt_of 2)
 check "follow-up sends the ledger with the response" grep -q 'Author: fixed: changed it' <(prompt_of 2)
 check "follow-up sends the delta" grep -q '^+more' <(prompt_of 2)
 check "follow-up never resumes" bash -c '! grep -qx resume "$1"' _ "$MOCK_STATE/args-2"
+check "round 2 is a plain follow-up" grep -q '^# This is a follow-up round' <(prompt_of 2)
+check "round 2 says the next round is full" grep -q '^NEXT_ROUND: full$' <<<"$OUT"
 
 echo "R1-1: declined: out of scope" > "$T/resp2"
 run_more again "$ID" --response "$T/resp2"
 check "a decline may run on an unchanged target" test "$RC" -eq 0
 check "resolved blocker gives APPROVE" grep -q '^VERDICT: APPROVE' <<<"$OUT"
+check "round 3 is a full review" grep -q '^# This is a full-review round' <(prompt_of 3)
+check "a full round gets round 1's budget" grep -q 'at most 6 shell commands' <(prompt_of 3)
+check "a full round still sends the open ledger" grep -q 'Author: declined: out of scope' <(prompt_of 3)
+check "a full round lists settled findings" grep -q '^- \*\*R1-2\*\* (noted)' <(prompt_of 3)
+check "a full round inlines the whole target" bash -c 'grep -q "<current_version>" "$1" && grep -q "^+more" "$1"' _ "$MOCK_STATE/prompt-3"
+check "a full round is marked in the report" grep -q '^# Codex code review, round 3 of 3 (full review)' <<<"$OUT"
+check "the last round has no next round" grep -q '^NEXT_ROUND: none$' <<<"$OUT"
 run_more again "$ID" --response "$T/resp2"
 check "again after the cap (approved) exits 0 and runs nothing" bash -c '[[ $1 -eq 0 && $2 == *"verdict stands"* ]]' _ "$RC" "$OUT"
 run_more status "$ID"
 check "status shows a row per round and a total" bash -c 'grep -q "^3 " <<<"$1" && grep -q "^total" <<<"$1"' _ "$OUT"
+check "status shows which rounds were full" bash -c 'grep -qE "^1 +full " <<<"$1" && grep -qE "^2 +follow-up " <<<"$1" && grep -qE "^3 +full " <<<"$1"' _ "$OUT"
 run_more status
 check "status with no id lists reviews" grep -q "$ID" <<<"$OUT"
+cd "$HERE"
+
+# --full-rounds 1 keeps every later round a follow-up; a review saved before full rounds existed does too.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+blocked='{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"no"}],"findings":[]}'
+answers "$T/ans-full1" "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" "$blocked" "$blocked"
+run code --max-rounds 3 --full-rounds 1; ID="$(review_id)"
+check "--full-rounds 1 is saved as [1]" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$ID/meta.json")" = '[1]'
+echo "R1-1: fixed: x" > "$T/r"
+echo r2 >> a.txt; run_more again "$ID" --response "$T/r"
+echo r3 >> a.txt; run_more again "$ID" --response "$T/r"
+check "with --full-rounds 1, round 3 is a follow-up" grep -q '^# This is a follow-up round' <(prompt_of 3)
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+missed="$(finding true | sed 's/"new_area"/"missed_earlier"/')"
+answers "$T/ans-missed" "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" \
+  "{\"summary\":\"s\",\"prior\":[{\"id\":\"R1-1\",\"status\":\"resolved\",\"note\":\"\"}],\"findings\":[$missed]}"
+run code; ID="$(review_id)"
+echo r2 >> a.txt; run_more again "$ID" --response "$T/r"
+check "a finding missed earlier is marked in the report" grep -q '^- \*\*R2-1\*\* BLOCKING, high, missed earlier' <<<"$OUT"
+run code --max-rounds 3 --full-rounds 3; ID="$(review_id)"
+check "round 1 is always full" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$ID/meta.json")" = '[1,3]'
+jq 'del(.full_rounds)' "$CODEX_REVIEW_DIR/$ID/meta.json" > "$T/m" && mv "$T/m" "$CODEX_REVIEW_DIR/$ID/meta.json"
+echo r4 >> a.txt; run_more again "$ID" --response "$T/r"
+echo r5 >> a.txt; run_more again "$ID" --response "$T/r"
+check "an older review without full_rounds stays follow-up only" grep -q '^# This is a follow-up round' <(prompt_of 3)
 cd "$HERE"
 
 # Missing and duplicated prior entries keep a blocker open; the cap exits 5.

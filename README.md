@@ -31,14 +31,18 @@ follow-up. And across about 60 late-round findings in earlier reviews:
 So the plugin:
 
 1. **Inlines the target and caps exploration.** The plan, design doc or diff goes into the prompt, with the files it
-   names listed. Codex may run at most 6 shell commands in round 1 and 3 in follow-ups (`--budget`). Web search is
-   off (`-c web_search="disabled"`).
+   names listed. Codex may run at most 6 shell commands in a full round and 3 in other follow-ups (`--budget`).
+   Web search is off (`-c web_search="disabled"`).
 2. **Runs fresh, compact follow-ups, never `resume`.** Round N sees only:
    - the current version (minus a `## Plan reviews` section);
    - a `diff -u` delta since the last round;
    - a ledger of open findings, each with the author's response (`fixed` / `declined: why` / `deferred: why`).
 
-   It verifies each ledger item, and reviews only the changed text and what that text affects.
+   It verifies each ledger item, and reviews only the changed text and what that text affects. The exception is
+   a **full round** (`--full-rounds`, default rounds 1 and 3): it also re-reviews the whole current version with
+   round 1's budget, to catch what round 1 missed once the first fixes have settled. It is told which findings are
+   already settled, so it doesn't raise them again, and it keeps the same blocking bar. A full round costs about
+   as much as round 1. `--full-rounds 1` turns the extra full round off.
 3. **Has one blocking bar in every round.** BLOCKING needs a concrete failure in normal use, or a broken stated
    requirement or invariant, at medium or higher confidence, inside the scope. Everything else is non-blocking (at
    most 3 per round) and goes on a deferred list. Design-doc reviews never block on implementation detail.
@@ -46,8 +50,8 @@ So the plugin:
    assigns stable IDs, keeps a `fixed` claim open until Codex verifies it, and says APPROVE only when no blocker is
    open. A finding whose fix caused a finding whose fix caused it is reported as a `CHAIN`, the signal to simplify
    instead of patching again.
-5. **Caps rounds** (`--max-rounds`, default 3) and reports the last verdict honestly (exit 5).
-6. **Uses medium effort** by default.
+5. **Caps rounds** (`--max-rounds`, default 5) and reports the last verdict honestly (exit 5).
+6. **Uses your Codex model and reasoning effort** (`~/.codex/config.toml`) unless `--model` or `--effort` is given.
 7. **Measures every round:** input, cached, output and reasoning tokens, the model-call count and the wall time,
    per round and in total (`codex-review status`).
 
@@ -108,7 +112,8 @@ R1-4: deferred: exact retry limits belong to the phase plan
 ```
 
 Options: `--focus TEXT`, `--preset security|architecture|api|test`, `--level TEXT` (e.g. "dev tool: normal use
-only"), `--rules FILE`, `--max-rounds N`, `--budget N`, `--model M`, `--effort minimal|low|medium|high|xhigh`.
+only"), `--rules FILE`, `--max-rounds N`, `--full-rounds LIST` (default `1,3`; round 1 is always full),
+`--budget N`, `--model M`, `--effort minimal|low|medium|high|xhigh`.
 `--last-commit` and `--range` are fixed targets, so their reviews are single-round; use `--branch` to iterate.
 
 Project review rules can live in `~/.config/codex-reviewers/<repo folder name>.md`. The automatic lookup never
