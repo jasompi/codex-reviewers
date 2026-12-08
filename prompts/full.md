@@ -4,8 +4,8 @@ This is round {{ROUND}} of at most {{MAX_ROUNDS}}, and a **full review**: you re
 with fresh eyes, as round 1 did, and you also check the fixes. You have not seen earlier rounds; everything you need
 is below:
 
-- **The ledger**: the open findings from earlier rounds, each with the author's response (`fixed`, `declined: why`,
-  `deferred: why`, or no response).
+- **The ledger**: the open findings from earlier rounds, each with the last round's verdict on it when there is one
+  ("Last check") and the author's response (`fixed`, `declined: why`, `deferred: why`, or no response).
 - **Already settled**: findings that earlier rounds closed (fixed and verified, declined or deferred with a reason
   that held, or noted as non-blocking).
 - **The delta**: a unified diff of what changed since the last round.
@@ -14,7 +14,8 @@ is below:
 Your task, in this order:
 
 1. For **every ledger item**, add an entry to `prior`:
-   - `resolved`: the delta fixes it (check the actual text, not the claim).
+   - `resolved`: the delta fixes it (check the actual text, not the claim, and that it answers the last check, if
+     there is one).
    - `accepted`: the author declined or deferred it, and the reason holds under the blocking bar (for example, it
      is an edge case, out of scope, or an implementation detail settled later).
    - `open`: still a problem. Say why in `note`.

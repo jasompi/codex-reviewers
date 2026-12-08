@@ -36,7 +36,8 @@ So the plugin:
 2. **Runs fresh, compact follow-ups, never `resume`.** Round N sees only:
    - the current version (minus a `## Plan reviews` section);
    - a `diff -u` delta since the last round;
-   - a ledger of open findings, each with the author's response (`fixed` / `declined: why` / `deferred: why`).
+   - a ledger of open findings, each with the last round's verdict on it and the author's response (`fixed` /
+     `declined: why` / `deferred: why`).
 
    It verifies each ledger item, and reviews only the changed text and what that text affects. The exception is
    a **full round** (`--full-rounds`, default rounds 1 and 3): it also re-reviews the whole current version with
@@ -50,7 +51,11 @@ So the plugin:
    assigns stable IDs, keeps a `fixed` claim open until Codex verifies it, and says APPROVE only when no blocker is
    open. A finding whose fix caused a finding whose fix caused it is reported as a `CHAIN`, the signal to simplify
    instead of patching again.
-5. **Caps rounds** (`--max-rounds`, default 5) and reports the last verdict honestly (exit 5).
+5. **Caps rounds** (`--max-rounds`, default 5) and reports the last verdict honestly (exit 5). Only you can go past
+   the cap: `again … --extra-rounds N`. A round past the cap is an **extra round**. It checks only each open
+   finding's fix, against the last round's note on it, and what the fix changed, with the follow-up budget, and it
+   is never a full round. A new blocker that none of its fixes caused is recorded as non-blocking, so extra rounds
+   converge instead of opening new fronts.
 6. **Uses your Codex model and reasoning effort** (`~/.codex/config.toml`) unless `--model` or `--effort` is given.
 7. **Measures every round:** input, cached, output and reasoning tokens, the model-call count and the wall time,
    per round and in total (`codex-review status`).
@@ -100,6 +105,7 @@ codex-review design --doc docs/design/thing.md --since main     # round 1 frames
 codex-review code                                               # uncommitted changes (default)
 codex-review code --branch main --preset security
 codex-review again <REVIEW_ID> --response responses.txt         # the next round
+codex-review again <REVIEW_ID> --response r.txt --extra-rounds 1 # one verify-only round past the cap
 codex-review status [<REVIEW_ID>]                               # per-round tokens and time; no ID lists reviews
 ```
 
@@ -131,7 +137,7 @@ Exit codes:
 | 0 | ok |
 | 2 | usage |
 | 3 | nothing to review, or nothing changed since the last round |
-| 5 | the round cap was reached with blockers open |
+| 5 | the round cap was reached with blockers open (`again … --extra-rounds 1` adds a verify-only round) |
 | 6 | out of credits or a usage limit |
 | 124 | timeout |
 | 127 | codex or jq is missing |

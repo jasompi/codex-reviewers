@@ -1,6 +1,6 @@
 ---
 name: codex-review
-description: Use when the user wants a review from OpenAI's Codex CLI — "ask codex to review the plan", "codex review my changes", "have codex check the design doc", "codex round N", "run codex on this branch" — or when a standing rule says plans or code get a Codex review. Runs token-efficient, multi-round plan, design-doc and code reviews through the `codex-review` script: inlined inputs, a command budget, no web search, fresh compact follow-ups with a findings ledger, one blocking bar, a script-computed verdict and a round cap. Also covers setup and troubleshooting.
+description: Use when the user wants a review from OpenAI's Codex CLI — "ask codex to review the plan", "codex review my changes", "have codex check the design doc", "codex round N", "one more codex round", "run codex on this branch" — or when a standing rule says plans or code get a Codex review. Runs token-efficient, multi-round plan, design-doc and code reviews through the `codex-review` script: inlined inputs, a command budget, no web search, fresh compact follow-ups with a findings ledger, one blocking bar, a script-computed verdict and a round cap. Also covers setup and troubleshooting.
 ---
 
 # Codex review
@@ -45,7 +45,8 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 - Add `--focus "…"` for the user's specific worry.
 - Add `--preset security|architecture|api|test` for a focus area.
 - Add `--level "…"` to set strictness (e.g. "dev tool: only normal use matters").
-- Add `--max-rounds N` when the user names a cap. The default is 5: the user's cap is firm.
+- Add `--max-rounds N` when the user names a cap. The default is 5. You never raise the cap yourself; only the user
+  can, by asking for more rounds (see "Extra rounds" in §4).
 - Add `--full-rounds LIST` only when asked (default `1,3`; `--full-rounds 1` means no extra full round).
 - Pass `--model` or `--effort` only when asked (by default both come from the user's Codex config).
 
@@ -62,7 +63,7 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 The output ends with these lines:
 - `VERDICT` (`APPROVE` iff no blocker is open; the script computes it);
 - `ROUND n/max`;
-- `NEXT_ROUND` (`follow-up`, `full` or `none`);
+- `NEXT_ROUND` (`follow-up`, `full`, `extra` or `none`);
 - `OPEN_BLOCKERS`;
 - `CHAIN`;
 - `SNAPSHOT`;
@@ -73,7 +74,7 @@ The output ends with these lines:
 
 Exit codes:
 - `3`: nothing to review, or nothing changed since the last round.
-- `5`: the cap was reached with blockers open.
+- `5`: the cap was reached with blockers open (the user may ask for an extra round; see §4).
 - `6`: out of credits. Stop and tell the user. Don't switch models or retry on your own.
 - `124`: timeout. Narrow the scope or lower the budget.
 - `127`: codex or jq is missing.
@@ -89,8 +90,9 @@ Exit codes:
 ## 4. The fix loop, after each verdict, in this order
 
 1. `APPROVE`: stop.
-2. Round cap reached (exit 5): stop. Report `REQUEST_CHANGES` and the open IDs honestly. If a standing rule says to
-   fold the last findings in, do so and say they are unverified by Codex.
+2. Round cap reached (exit 5): stop. Report `REQUEST_CHANGES` and the open IDs honestly, and tell the user they can
+   ask for an extra round, which only verifies the fixes. If a standing rule says to fold the last findings in, do
+   so and say they are unverified by Codex.
 3. `CHAIN` is not `none`: a blocker came from a fix that itself came from a fix. Stop patching, and offer the user a
    cut or simplification of that area.
 4. Otherwise:
@@ -109,9 +111,27 @@ A `fixed` claim keeps a blocker open until Codex verifies it. A decline is accep
 blocking bar. A new blocker marked "missed earlier" (usually from a full round) is in text that hasn't changed: it is a real
 finding round 1 missed, not a moving target, so handle it like a round-1 finding.
 
+### Extra rounds: only when the user asks
+
+Only the user can take a review past its cap. A standing rule ("at most 3 rounds") doesn't do it, and neither does
+a blocker you think is serious. When the user asks for more rounds after the cap ("one more round", "do round 6",
+"two more rounds"), do this:
+
+1. Fold in the fixes for the open blockers (in review-only mode, the ones the user chose), following the fix rules,
+   and write the response file. Each open item's last check in `round-N.md` ("Earlier findings") says what is still
+   wrong. Fix exactly that, because the extra round checks each fix against that note.
+2. Run `codex-review again <REVIEW_ID> --response <file> --extra-rounds 1` (`N` when the user asks for N more).
+3. Tell the user what an extra round does. It checks each fix and what the fix changed, with the follow-up budget,
+   and is never a full re-review, even on a round listed in `--full-rounds`. A new blocker that none of this
+   round's fixes caused is recorded as non-blocking and marked "outside the extra round's scope". If one looks
+   serious, offer a new review rather than more rounds.
+4. If it ends with exit 5 again, stop and report as in step 2. If an ID stays open through an extra round, or
+   `CHAIN` is not `none`, offer to cut or simplify that area instead of running another round.
+
 ## 5. Report
 
-For each round, report the verdict, the number of new blockers, the tokens and the time. At the end, report the
+For each round, report the verdict, the number of new blockers, the tokens and the time, and say when it was an
+extra round. At the end, report the
 final verdict, the open IDs and the non-blocking (deferred) findings. `codex-review status <ID>` prints the per-round
 table and totals, and warns when the target changed after the reviewed snapshot. For plans, add these to the plan's
 `## Plan reviews` section (the script strips that section from what it sends), only when you are authorised to edit

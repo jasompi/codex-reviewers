@@ -8,7 +8,7 @@
 #   codex-review design --doc FILE [--since REV] [--ref FILE ...] [options]
 #                                                                      round 1 of a design-doc review
 #   codex-review code   [scope] [options]                              round 1 of a code review
-#   codex-review again  ID --response FILE                             the next round
+#   codex-review again  ID --response FILE [--extra-rounds N]          the next round
 #   codex-review status [ID]                                           rounds, tokens, open blockers
 #                                                                      (no ID: list recent reviews)
 #
@@ -33,6 +33,10 @@
 #
 #   again --response FILE: one line per ledger item,
 #                "R1-2: fixed: <what changed>" | "R1-3: declined: <why>" | "R1-4: deferred: <why>"
+#   again --extra-rounds N: raise the round cap by N, only when the user asks for more rounds.
+#                A round past the original cap is an extra round: it verifies the fixes and what they
+#                changed (never a full review), and a new blocker that none of its fixes caused is
+#                recorded as non-blocking. The new cap is saved only if the round succeeds.
 #
 # Environment:
 #   CODEX_REVIEW_DIR            state directory (default: $TMPDIR/codex-reviews)
@@ -65,7 +69,7 @@ MAX_NONBLOCKING=3
 
 die()  { echo "codex-review: $*" >&2; exit 2; }
 warn() { echo "codex-review: $*" >&2; }
-usage() { sed -n '2,45p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$SELF"; exit 2; }
 abspath() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 sha256() {
@@ -312,14 +316,19 @@ usage_json() {
 
 fmt_secs() { local s=$1; if [[ $s -ge 60 ]]; then echo "$((s / 60))m$((s % 60))s"; else echo "${s}s"; fi; }
 
-# is_full_round_in META N — like is_full_round, straight from a review's meta.json.
-is_full_round_in() { jq -e --argjson n "$2" 'any((.full_rounds // [1])[]; . == $n)' "$1" >/dev/null; }
+# round_kind_in META N — what round N of a review is: full, extra (past the planned cap) or follow-up.
+round_kind_in() {
+  jq -r --argjson n "$2" 'if $n > (.planned_rounds // .max_rounds) then "extra"
+    elif any((.full_rounds // [1])[]; . == $n) then "full" else "follow-up" end' "$1"
+}
 
 # render DIR ROUND — prints round ROUND's report (and saves it as round-N.md).
 render() {
   local dir="$1" n="$2" ledger="$1/ledger.json" meta="$1/meta.json"
-  local verdict open chain sha max total_line round_line
+  local verdict open chain sha max total_line round_line kind tag=""
   max=$(jq -r .max_rounds "$meta")
+  kind="$(round_kind_in "$meta" "$n")"
+  if [[ "$kind" == extra ]]; then tag=" (extra round)"; elif [[ "$kind" == full && $n -gt 1 ]]; then tag=" (full review)"; fi
   sha=$(jq -r ".snapshots[\"$n\"]" "$meta")
   verdict=$(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$ledger")
   open=$(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$ledger")
@@ -332,7 +341,7 @@ render() {
   round_line=$(jq -r '"input=\(.input) cached=\(.cached) output=\(.output) reasoning=\(.reasoning) calls=\(.calls // "n/a")"' "$dir/usage-$n.json")
   total_line=$(jq -s -r '"input=\(map(.input)|add) cached=\(map(.cached)|add) output=\(map(.output)|add)"' "$dir"/usage-*.json)
   {
-    echo "# Codex $(jq -r .type "$meta") review, round $n of $max$(is_full_round_in "$meta" "$n" && [[ $n -gt 1 ]] && echo " (full review)"): $verdict"
+    echo "# Codex $(jq -r .type "$meta") review, round $n of $max$tag: $verdict"
     echo
     echo "Target: $(jq -r .desc "$meta")"
     echo
@@ -352,8 +361,12 @@ render() {
       [ .[] | select(.round == $n) ] as $new
       | if ($new | length) == 0 then "None." else
           ($new | sort_by(if .blocking then 0 else 1 end, ({"critical":0,"high":1,"medium":2,"low":3}[.severity]))[]
-           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" elif .origin == "missed_earlier" and .round > 1 then ", missed earlier" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
+           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .out_of_scope then ", outside the extra round'"'"'s scope" elif .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" elif .origin == "missed_earlier" and .round > 1 then ", missed earlier" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
         end' "$ledger"
+    if jq -e --argjson n "$n" 'any(.[]; .round == $n and .out_of_scope == true)' "$ledger" >/dev/null; then
+      echo
+      echo "An extra round only verifies fixes: a finding outside its scope (not caused by one of this round's fixes) is recorded as non-blocking. A new review can take it up."
+    fi
     local deferred
     deferred=$(jq -r '[ .[] | select(.blocking | not) ] | length' "$ledger")
     if [[ $deferred -gt 0 ]]; then
@@ -363,7 +376,7 @@ render() {
     echo
     echo "VERDICT: $verdict"
     echo "ROUND: $n/$max"
-    echo "NEXT_ROUND: $(if [[ $n -ge $max ]]; then echo none; elif is_full_round_in "$meta" $((n + 1)); then echo full; else echo follow-up; fi)"
+    echo "NEXT_ROUND: $(if [[ $n -ge $max ]]; then echo none; else round_kind_in "$meta" $((n + 1)); fi)"
     echo "OPEN_BLOCKERS: $open"
     echo "CHAIN: $chain"
     echo "SNAPSHOT: sha256 $sha"
@@ -558,7 +571,7 @@ start_review() {
         --argjson refs "$(printf '%s\n' ${REFS[@]+"${REFS[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
         '{type:$type, scope:$scope, doc:$doc, since:$since, base:$base, range:$range, files:$files, refs:$refs,
           focus:$focus, preset:$preset, level:$level, rules:$rules, model:$model, effort:$effort, workdir:$workdir,
-          in_git:$in_git, desc:$desc, max_rounds:$max, full_rounds:$full, budget:$budget, round:1,
+          in_git:$in_git, desc:$desc, max_rounds:$max, planned_rounds:$max, full_rounds:$full, budget:$budget, round:1,
           snapshots:{"1":$sha}}' > "$st/meta.json"
   mkdir -p "$STATE_ROOT"
   mv "$st" "$STATE_ROOT/$id" || die "cannot save the review state under $STATE_ROOT"
@@ -571,6 +584,10 @@ finish_code() {
   local dir="$1" n="$2"
   if [[ $n -ge $(jq -r .max_rounds "$dir/meta.json") ]] && jq -e 'any(.[]; .blocking and .status=="open")' "$dir/ledger.json" >/dev/null; then
     echo "codex-review: round cap reached with blockers open; report the verdict as it stands." >&2
+    case "$(jq -r .scope "$dir/meta.json")" in
+      last-commit|range) ;;
+      *) echo "codex-review: only the user can extend the cap. If they ask for another round, fold the fixes in and run: codex-review again $(basename "$dir") --response FILE --extra-rounds 1 (an extra round verifies the fixes only)." >&2 ;;
+    esac
     exit 5
   fi
   exit 0
@@ -583,13 +600,10 @@ load_meta() {  # sets the globals start_review sets, from meta.json
   BASE=$(jq -r .base "$m"); RANGE=$(jq -r .range "$m"); FOCUS=$(jq -r .focus "$m"); PRESET=$(jq -r .preset "$m")
   LEVEL=$(jq -r .level "$m"); RULES_FILE=$(jq -r .rules "$m"); MODEL=$(jq -r .model "$m"); EFFORT=$(jq -r .effort "$m")
   WORKDIR=$(jq -r .workdir "$m"); IN_GIT=$(jq -r .in_git "$m"); MAX_ROUNDS=$(jq -r .max_rounds "$m")
-  BUDGET=$(jq -r '.budget // 6' "$m"); FULL_ROUNDS=$(jq -c '.full_rounds // [1]' "$m")  # older reviews: round 1 only
+  BUDGET=$(jq -r '.budget // 6' "$m"); PLANNED_ROUNDS=$(jq -r '.planned_rounds // .max_rounds' "$m")
   FILES=(); while IFS= read -r f; do [[ -n "$f" ]] && FILES+=("$f"); done < <(jq -r '.files[]' "$m")
   REFS=(); while IFS= read -r f; do [[ -n "$f" ]] && REFS+=("$f"); done < <(jq -r '(.refs // [])[]' "$m")
 }
-
-# is_full_round N — true when round N re-reviews the whole target (needs load_meta).
-is_full_round() { jq -e -n --argjson f "$FULL_ROUNDS" --argjson n "$1" 'any($f[]; . == $n)' >/dev/null; }
 
 resolve_id() {
   local id="${1%/}"
@@ -599,18 +613,24 @@ resolve_id() {
 }
 
 again_review() {
-  [[ $# -ge 1 ]] || die "usage: codex-review again ID --response FILE"
-  local dir response=""; dir="$(resolve_id "$1")"; shift
+  [[ $# -ge 1 ]] || die "usage: codex-review again ID --response FILE [--extra-rounds N]"
+  local dir response="" extra_rounds=""; dir="$(resolve_id "$1")"; shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --response) [[ $# -ge 2 ]] || die "--response needs a file"; response="$2"; shift 2 ;;
+      --extra-rounds) [[ $# -ge 2 ]] || die "--extra-rounds needs a number"; extra_rounds="$2"; shift 2 ;;
       *) die "unknown argument '$1'" ;;
     esac
   done
   [[ -n "$response" && -f "$response" ]] || die "again needs --response FILE (one line per ledger item: 'R1-2: fixed: ...')"
+  if [[ -n "$extra_rounds" ]] && ! [[ "$extra_rounds" =~ ^[1-9][0-9]*$ ]]; then die "--extra-rounds must be a positive number"; fi
   need_tools; need_codex
   load_meta "$dir"
   local prev n; prev=$(jq -r .round "$dir/meta.json"); n=$((prev + 1))
+  if [[ -n "$extra_rounds" ]]; then
+    [[ "$SCOPE" != last-commit && "$SCOPE" != range ]] || die "a fixed target is single-round; start a --branch or --uncommitted review instead"
+    MAX_ROUNDS=$((MAX_ROUNDS + extra_rounds))  # saved with the round, so a failed round keeps the old cap
+  fi
   if [[ $prev -ge $MAX_ROUNDS ]]; then
     echo "codex-review: this review already used its $MAX_ROUNDS round(s); its verdict stands." >&2
     [[ "$SCOPE" == last-commit || "$SCOPE" == range ]] && echo "codex-review: a fixed target is single-round; start a --branch or --uncommitted review instead." >&2
@@ -646,19 +666,25 @@ again_review() {
 
   local items="$WORK/ledger-items.md"
   jq -r '.[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted"))
-         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
+         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\(if .last_check then "\n  - Last check, round \(.last_check.round) (\(.last_check.status)): \(.last_check.note)" else "" end)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
   local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted")) | .id ]' "$ledger")"
 
   # A full round re-reviews the whole target with round 1's budget, and is told what is already settled.
-  local full=0 budget=$FOLLOWUP_BUDGET kind="follow-up" round_prompt="followup.md" i
-  if is_full_round "$n"; then full=1; budget=$BUDGET; kind="full review"; round_prompt="full.md"; fi
+  # An extra round (past the planned cap, only on request) is never full: it verifies this round's fixes.
+  local kind full=0 extra=0 budget=$FOLLOWUP_BUDGET label="follow-up" round_prompt="followup.md" i
+  kind="$(round_kind_in "$dir/meta.json" "$n")"
+  case "$kind" in
+    full)  full=1; budget=$BUDGET; label="full review"; round_prompt="full.md" ;;
+    extra) extra=1; label="extra round: verifies the fixes"; round_prompt="extra.md" ;;
+  esac
+  local fixed_ids; fixed_ids="$(jq -c '[ .[] | select(.kind == "fixed") | .id ] | unique' "$resp")"
 
   local prompt="$WORK/prompt.md"
   INLINE_LEFT=$INLINE_LIMIT
   {
     common_prompt "$budget"
     echo
-    sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" "$PROMPTS/$round_prompt"
+    sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" -e "s/{{PLANNED_ROUNDS}}/$PLANNED_ROUNDS/g" "$PROMPTS/$round_prompt"
     echo
     echo "# The ledger"
     echo
@@ -694,7 +720,7 @@ again_review() {
     fi
   } > "$prompt"
 
-  echo "codex-review: round $n of $MAX_ROUNDS ($kind), $(jq length <<<"$sent") ledger item(s) (effort=${EFFORT:-codex default}, budget=$budget)..." >&2
+  echo "codex-review: round $n of $MAX_ROUNDS ($label), $(jq length <<<"$sent") ledger item(s) (effort=${EFFORT:-codex default}, budget=$budget)..." >&2
   run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
   [[ $rc -eq 0 ]] || exit "$rc"
 
@@ -702,19 +728,28 @@ again_review() {
   local tid; tid="$(jq -r 'select(.type=="thread.started") | .thread_id' "$WORK/events.jsonl" | head -1)"
   jq --argjson sent "$sent" '
       [ .prior[] | select(.id as $i | $sent | index($i)) ] | group_by(.id)
-      | map(select(length == 1) | .[0]) | map({ (.id): .status }) | add // {}' "$WORK/out.json" > "$WORK/status.json"
+      | map(select(length == 1) | .[0]) | map({ (.id): { status, note } }) | add // {}' "$WORK/out.json" > "$WORK/status.json"
   jq -r '.prior | map(.id) | group_by(.) | map(select(length > 1) | .[0]) | .[]' "$WORK/out.json" 2>/dev/null \
     | while IFS= read -r d; do warn "Codex reported $d more than once; it stays open"; done
-  jq --argjson n "$n" --slurpfile st "$WORK/status.json" --slurpfile out "$WORK/out.json" '
+  # Codex's note is kept as the item's last check, so the next round sees what was still wrong.
+  # In an extra round, a new blocker counts only when one of this round's fixes caused it.
+  jq --argjson n "$n" --argjson extra "$extra" --argjson fixed "$fixed_ids" \
+     --slurpfile st "$WORK/status.json" --slurpfile out "$WORK/out.json" '
       (map(.id)) as $ids
-      | map(($st[0][.id]) as $new
-            | if $new == null then .
-              elif $new == "open" then .status = (if .blocking then "open" else "noted" end)
-              elif $new == "accepted" and ((.response | test("^(declined|deferred)")) | not) then .
-              else .status = $new end)
-      + [ $out[0].findings | to_entries[] | .value + { id: "R\($n)-\(.key + 1)", round: $n,
-            introduced_by: (if (.value.introduced_by as $x | $ids | index($x)) then .value.introduced_by else "" end),
-            status: (if .value.blocking then "open" else "noted" end), response: "" } ]' \
+      | map(($st[0][.id]) as $p
+            | if $p == null then .
+              else .last_check = { round: $n, status: $p.status, note: $p.note }
+                | if $p.status == "open" then .status = (if .blocking then "open" else "noted" end)
+                  elif $p.status == "accepted" and ((.response | test("^(declined|deferred)")) | not) then .
+                  else .status = $p.status end
+              end)
+      + [ $out[0].findings | to_entries[]
+          | (.value.introduced_by as $x | if ($ids | index($x)) then $x else "" end) as $by
+          | ($extra == 1 and .value.blocking and (($fixed | index($by)) | not)) as $oos
+          | .value + { id: "R\($n)-\(.key + 1)", round: $n, introduced_by: $by,
+                       blocking: (.value.blocking and ($oos | not)),
+                       status: (if .value.blocking and ($oos | not) then "open" else "noted" end), response: "" }
+          + (if $oos then { out_of_scope: true } else {} end) ]' \
      "$ledger" > "$WORK/ledger.next.json"
 
   cp "$WORK/out.json" "$dir/round-$n.json.tmp"
@@ -722,7 +757,9 @@ again_review() {
   usage_json "$WORK/events.jsonl" "$tid" "$RUN_SECONDS" > "$dir/usage-$n.json.tmp"
   cp "$snap" "$dir/snapshot-$n.txt.tmp"
   cp "$WORK/ledger.next.json" "$dir/ledger.json.tmp"
-  jq --argjson n "$n" --arg sha "$(sha256 "$snap")" '.round = $n | .snapshots[($n|tostring)] = $sha' "$dir/meta.json" > "$dir/meta.json.tmp"
+  jq --argjson n "$n" --arg sha "$(sha256 "$snap")" --argjson max "$MAX_ROUNDS" --argjson planned "$PLANNED_ROUNDS" \
+     '.round = $n | .snapshots[($n|tostring)] = $sha | .max_rounds = $max | .planned_rounds = $planned' \
+     "$dir/meta.json" > "$dir/meta.json.tmp"
   local f
   for f in round-$n.json events-$n.jsonl usage-$n.json snapshot-$n.txt ledger.json meta.json; do mv "$dir/$f.tmp" "$dir/$f"; done
   render "$dir" "$n"
@@ -751,7 +788,7 @@ status_review() {
   printf '%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round kind new_block input cached uncached output reasoning calls time
   local i
   for ((i = 1; i <= n; i++)); do
-    jq -r --argjson i "$i" --arg kind "$(if is_full_round "$i"; then echo full; else echo follow-up; fi)" --slurpfile led "$dir/ledger.json" '
+    jq -r --argjson i "$i" --arg kind "$(round_kind_in "$dir/meta.json" "$i")" --slurpfile led "$dir/ledger.json" '
       "\($i)|\($kind)|\([$led[0][] | select(.round == $i and .blocking)] | length)|\(.input)|\(.cached)|\(.input - .cached)|\(.output)|\(.reasoning)|\(.calls // "n/a")|\(.seconds)s"' \
       "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 }'
   done

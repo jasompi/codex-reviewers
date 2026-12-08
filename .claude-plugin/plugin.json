@@ -1,7 +1,7 @@
 {
   "name": "codex-reviewers",
   "description": "Multi-round plan, design-doc and code reviews from OpenAI's Codex CLI, built to spend few tokens: inlined inputs, a command budget, no web search, fresh compact follow-ups with a findings ledger, one blocking bar, a script-computed verdict, a round cap, and per-round token and time reporting.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "Jasom Pi",
     "email": "jasom.pi@gmail.com"

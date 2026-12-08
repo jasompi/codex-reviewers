@@ -25,6 +25,7 @@ jq -e '
     else true end;
   strict' schemas/review.schema.json >/dev/null || { echo "schema is not strict-mode safe"; fail=1; }
 for p in prompts/_common.md prompts/plan.md prompts/design.md prompts/code.md prompts/followup.md \
+         prompts/full.md prompts/extra.md \
          prompts/presets/security.md prompts/presets/architecture.md prompts/presets/api.md prompts/presets/test.md; do
   [[ -s "$p" ]] || { echo "missing prompt: $p"; fail=1; }
 done

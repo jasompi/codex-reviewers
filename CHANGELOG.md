@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- Extra rounds: `codex-review again ID --response FILE --extra-rounds N` raises the round cap by N, for when the
+  user asks for another round after the cap with blockers still open. It is refused for `--last-commit` and
+  `--range` reviews, and the new cap is saved only if the round succeeds. A round past the original cap is an extra
+  round. It verifies each open finding's fix and what the fix changed, with the follow-up budget, and is never a
+  full round. A new blocker that none of its fixes caused is recorded as non-blocking ("outside the extra round's
+  scope"). The report, `NEXT_ROUND` (`extra`) and `status` mark extra rounds. At the cap, the script and the skill
+  say how to ask for one; the skill never extends the cap on its own.
+- The ledger keeps Codex's last note on each finding, and follow-ups see it ("Last check, round N (open): …"), so
+  a fix is checked against the objection it answers.
+- `--help` prints the whole header, including the exit codes.
+
 ## 0.2.0
 
 - Reasoning effort now defaults to the one set in Codex (`model_reasoning_effort` in `~/.codex/config.toml`)

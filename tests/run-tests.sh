@@ -277,12 +277,49 @@ echo r3 >> a.txt; echo "R2-1: fixed: y" > "$T/r"; run_more again "$ID" --respons
 check "two levels are a CHAIN" grep -q '^CHAIN: R3-1<-R2-1<-R1-1$' <<<"$OUT"
 cd "$HERE"
 
+# Extra rounds: only on request, verify-only, never full, and saved only when the round succeeds.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-extra" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"STILL-MISSES-X"}],"findings":[]}' \
+  "{\"summary\":\"s\",\"prior\":[{\"id\":\"R1-1\",\"status\":\"open\",\"note\":\"n\"}],\"findings\":[$(finding true R1-1),$(finding true)]}"
+run code --max-rounds 2; ID="$(review_id)"
+check "a new review records its planned cap" test "$(jq .planned_rounds "$CODEX_REVIEW_DIR/$ID/meta.json")" -eq 2
+echo r2 >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --response "$T/r"
+check "the cap with blockers open exits 5 and names --extra-rounds" bash -c '[[ $1 -eq 5 && $2 == *"--extra-rounds 1"* ]]' _ "$RC" "$OUT"
+echo r3 >> a.txt
+run_more again "$ID" --response "$T/r"
+check "again past the cap without --extra-rounds runs nothing" bash -c '[[ $1 -eq 5 && $2 == *"verdict stands"* && $(cat "$3/calls") -eq 2 ]]' _ "$RC" "$OUT" "$MOCK_STATE"
+run_more again "$ID" --response "$T/r" --extra-rounds 0
+check "--extra-rounds 0 is a usage error" test "$RC" -eq 2
+MOCK_STATE="$T/mock-extra-fail" MOCK_MODE=credits run_more again "$ID" --response "$T/r" --extra-rounds 1
+check "a failed extra round keeps the old cap" bash -c '[[ $1 -eq 6 && $(jq -c "[.max_rounds, .round]" "$2") == "[2,2]" ]]' _ "$RC" "$CODEX_REVIEW_DIR/$ID/meta.json"
+run_more again "$ID" --response "$T/r" --extra-rounds 1
+check "an extra round runs past the cap" grep -q '^ROUND: 3/3$' <<<"$OUT"
+check "an extra round is never full (3 is a default full round)" grep -q '^# This is an extra verification round' <(prompt_of 3)
+check "an extra round gets the follow-up budget" grep -q 'at most 3 shell commands' <(prompt_of 3)
+check "an extra round is told the planned cap" grep -q 'used its 2 planned rounds' <(prompt_of 3)
+check "the ledger carries the last round's note" grep -q '^  - Last check, round 2 (open): STILL-MISSES-X$' <(prompt_of 3)
+check "an extra round is marked in the report" grep -q '^# Codex code review, round 3 of 3 (extra round)' <<<"$OUT"
+check "a blocker caused by this round's fix stays blocking" grep -q '^- \*\*R3-1\*\* BLOCKING, high, introduced by the fix for R1-1' <<<"$OUT"
+check "a blocker no fix caused is recorded as non-blocking" grep -q "^- \*\*R3-2\*\* non-blocking, high, outside the extra round's scope" <<<"$OUT"
+check "only real blockers stay open" grep -q '^OPEN_BLOCKERS: R1-1,R3-1$' <<<"$OUT"
+check "the extended cap is saved" test "$(jq -c '[.max_rounds, .planned_rounds]' "$CODEX_REVIEW_DIR/$ID/meta.json")" = '[3,2]'
+check "the extended cap reached with blockers exits 5" test "$RC" -eq 5
+run_more status "$ID"
+check "status marks extra rounds" grep -qE '^3 +extra ' <<<"$OUT"
+cd "$HERE"
+
 # Fixed targets are single-round.
 R="$(new_repo)"; cd "$R"
 answers "$T/ans-last" "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}"
 run code --last-commit
 check "--last-commit with a blocker exits 5 (cap 1)" test "$RC" -eq 5
 check "--last-commit shows round 1/1" grep -q '^ROUND: 1/1$' <<<"$OUT"
+check "--last-commit never offers an extra round" bash -c '[[ $1 != *"--extra-rounds"* ]]' _ "$OUT"
+ID="$(review_id)"; echo "R1-1: declined: x" > "$T/r"
+run_more again "$ID" --response "$T/r" --extra-rounds 1
+check "--extra-rounds is refused for a fixed target" test "$RC" -eq 2
 cd "$HERE"; unset MOCK_ANSWERS
 
 # --- failures never change state ---------------------------------------------------------
