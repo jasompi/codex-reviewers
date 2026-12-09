@@ -6,10 +6,11 @@
 # findings). A two-pass round runs two mocks at once: a prompt with "# Pass: NAME" answers with
 # $MOCK_ANSWERS/pass-NAME.json when that file exists.
 #
-# Call N leaves $MOCK_STATE/call-N (a directory), prompt-N and args-N. Two mocks running at once
-# share nothing but that directory: each reads its prompt into a private file first, then claims
-# the lowest free N with an atomic mkdir. (A shared counter under a lock once mixed up the two
-# passes' prompts on a CI runner; that never reproduced locally.)
+# Call N leaves $MOCK_STATE/call-N, prompt-N and args-N. Two mocks running at once share nothing
+# but that directory: each reads its prompt into a private file first, then claims the lowest
+# free N by creating call-N with bash's noclobber redirect, which opens it with O_EXCL. Don't use
+# mkdir as the lock: uutils coreutils (Ubuntu 26.04, GitHub's ubuntu-latest) lets two concurrent
+# `mkdir`s of one path both succeed.
 #
 # MOCK_MODE: ok (default) | hang | credits | badjson | fail, for every call.
 # MOCK_FAIL_PASS=NAME, MOCK_HANG_PASS=NAME: that pass fails with out-of-credits, or hangs.
@@ -21,7 +22,7 @@ mkdir -p "$state"
 mine="$state/stdin.$$"
 cat > "$mine"   # the prompt comes on stdin
 pass="$(sed -n 's/^# Pass: \([a-z]*\)$/\1/p' "$mine" | head -1)"
-n=1; until mkdir "$state/call-$n" 2>/dev/null; do n=$((n + 1)); done
+n=1; set -C; until { : > "$state/call-$n"; } 2>/dev/null; do n=$((n + 1)); done; set +C
 mv "$mine" "$state/prompt-$n"
 printf '%s\n' "$@" > "$state/args-$n"
 
