@@ -48,6 +48,9 @@ prompt_of_pass() {  # prompt_of_pass NAME — the prompt of a two-pass round's N
   local f; for f in "$MOCK_STATE"/prompt-*; do grep -qx "# Pass: $1" "$f" && { cat "$f"; return; }; done; return 1
 }
 args_of() { cat "$MOCK_STATE/args-${1:-1}"; }
+calls_of() {  # calls_of — how many Codex calls the mock has seen in this mock state
+  set -- "$MOCK_STATE"/call-*; if [[ -e "$1" ]]; then echo $#; else echo 0; fi
+}
 
 # --- usage -------------------------------------------------------------------------------
 
@@ -312,7 +315,7 @@ echo r2 >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --respons
 check "the cap with blockers open exits 5 and names --extra-rounds" bash -c '[[ $1 -eq 5 && $2 == *"--extra-rounds 1"* ]]' _ "$RC" "$OUT"
 echo r3 >> a.txt
 run_more again "$ID" --response "$T/r"
-check "again past the cap without --extra-rounds runs nothing" bash -c '[[ $1 -eq 5 && $2 == *"verdict stands"* && $(cat "$3/calls") -eq 2 ]]' _ "$RC" "$OUT" "$MOCK_STATE"
+check "again past the cap without --extra-rounds runs nothing" bash -c '[[ $1 -eq 5 && $2 == *"verdict stands"* && $3 -eq 2 ]]' _ "$RC" "$OUT" "$(calls_of)"
 run_more again "$ID" --response "$T/r" --extra-rounds 0
 check "--extra-rounds 0 is a usage error" test "$RC" -eq 2
 MOCK_STATE="$T/mock-extra-fail" MOCK_MODE=credits run_more again "$ID" --response "$T/r" --extra-rounds 1
@@ -354,7 +357,7 @@ echo "{\"summary\":\"C\",\"prior\":[],\"findings\":[$(finding true "" "docs/x.md
 echo "{\"summary\":\"L\",\"prior\":[],\"findings\":[$(finding true)]}" > "$T/ans-pass/pass-logic.json"
 export MOCK_ANSWERS="$T/ans-pass"
 run plan --doc "$T/outside/two.md" --ref "$T/outside/ref.md" --passes 2; ID="$(review_id)"
-check "two passes run two Codex sessions" test "$(cat "$MOCK_STATE/calls")" -eq 2
+check "two passes run two Codex sessions" bash -c '[[ $1 -eq 2 ]] || { ls -la "$2" >&2; false; }' _ "$(calls_of)" "$MOCK_STATE"
 check "contracts gets the budget, the refs and the named files" \
   bash -c 'p="$(cat)"; grep -q "at most 6 shell commands" <<<"$p" && grep -q REF-BODY <<<"$p" && grep -qx -- "- a.txt" <<<"$p"' < <(prompt_of_pass contracts)
 check "logic gets a third of the budget and the target, but no refs or file list" \
@@ -383,7 +386,7 @@ run plan --doc "$T/outside/two.md" --passes 1
 check "one pass keeps the full round 3" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$(review_id)/meta.json")" = '[1,3]'
 echo change >> a.txt
 run code --passes 2
-check "code --passes 2 runs two passes" bash -c '[[ $(cat "$1/calls") -eq 2 ]] && grep -qx "# Pass: logic" "$1"/prompt-*' _ "$MOCK_STATE"
+check "code --passes 2 runs two passes" bash -c '[[ $2 -eq 2 ]] && grep -qx "# Pass: logic" "$1"/prompt-*' _ "$MOCK_STATE" "$(calls_of)"
 
 before="$(ls "$CODEX_REVIEW_DIR" | wc -l)"
 MOCK_FAIL_PASS=logic run plan --doc "$T/outside/two.md" --passes 2
@@ -393,7 +396,7 @@ MOCK_HANG_PASS=logic CODEX_REVIEW_TIMEOUT=2s run plan --doc "$T/outside/two.md" 
 check "a hung pass times the round out (124), promptly" bash -c '[[ $1 -eq 124 && $2 -lt 20 ]]' _ "$RC" "$(( $(date +%s) - start ))"
 check "failed passes save no state" test "$(ls "$CODEX_REVIEW_DIR" | wc -l)" -eq "$before"
 CODEX_REVIEW_TIMEOUT=abc run plan --doc "$T/outside/two.md"
-check "a bad CODEX_REVIEW_TIMEOUT exits 2 before any Codex call" bash -c '[[ $1 -eq 2 && ! -e "$2/calls" ]]' _ "$RC" "$MOCK_STATE"
+check "a bad CODEX_REVIEW_TIMEOUT exits 2 before any Codex call" bash -c '[[ $1 -eq 2 && $2 -eq 0 ]]' _ "$RC" "$(calls_of)"
 cd "$HERE"; unset MOCK_ANSWERS
 
 # The stable instructions are the same in every round (cache-friendly); the limits come last.
