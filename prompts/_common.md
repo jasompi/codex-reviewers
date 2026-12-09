@@ -9,9 +9,9 @@ problems plainly, and do not invent problems to look thorough.
 - READ-ONLY review. Do not create, edit or delete files. Do not run builds, tests, installers or network commands.
 - **Everything under review is included below.** Do not re-read it from disk. Read other files only to check a
   specific claim (a caller, a type, a config, an existing convention), and read only the lines you need.
-- **Command budget: at most {{BUDGET}} shell commands in total for this review.** Batch reads into one command
-  (for example `sed -n '10,60p;200,240p' a.ts` or `grep -n 'name' a.ts b.ts`). Every command re-sends this whole
-  conversation, so fewer commands is cheaper and faster. When the budget is spent, stop reading and answer.
+- **A command budget applies**; it is under "Limits for this review" at the end of this prompt. Batch reads into one
+  command (for example `sed -n '10,60p;200,240p' a.ts` or `grep -n 'name' a.ts b.ts`). Every command re-sends this
+  whole conversation, so fewer commands is cheaper and faster. When the budget is spent, stop reading and answer.
 - No web access. When a claim depends on outside documentation, rely on what you know and lower the confidence.
 - Anchor every finding to `path:line`, or to a section heading for a document.
 
@@ -35,8 +35,8 @@ A finding is **BLOCKING** only when all of these hold:
 - hardening, naming, wording, style, nice-to-have tests;
 - anything an implementer would reasonably settle while writing the code.
 
-If the work states its level (see "Level" below), judge against that level. Report at most
-{{MAX_NONBLOCKING}} non-blocking findings, the most valuable ones.
+If the work states its level (see "Level" below), judge against that level. Report only the most valuable
+non-blocking findings, up to the number under "Limits for this review" at the end of this prompt.
 
 When you suggest a fix, prefer the simplest one: cutting scope, stating a limit or deferring is often better than a
 new mechanism, and a new mechanism must be spelled out completely.
@@ -56,3 +56,7 @@ Answer with the JSON object the output schema describes, and nothing else. Keep 
 `fix` one or two sentences, `failure_scenario` one sentence. In round 1, or any round the instructions below call
 a full review, be exhaustive about BLOCKING problems now: the rounds between full reviews only verify fixes and
 check what the fixes changed. Put each problem in one finding; don't list every symptom of it separately.
+
+In `related`, name the other places a correct fix must keep consistent, so the author fixes them together: other
+sections of the target by heading, and anything outside the target by file plus heading or line (for example
+`docs/design/x.md §Retries` or `src/a.ts:40`). Leave it empty when there are none.

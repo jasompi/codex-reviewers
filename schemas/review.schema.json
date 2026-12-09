@@ -35,7 +35,7 @@
         "additionalProperties": false,
         "required": [
           "severity", "blocking", "origin", "introduced_by", "location",
-          "problem", "failure_scenario", "fix", "confidence"
+          "problem", "failure_scenario", "fix", "related", "confidence"
         ],
         "properties": {
           "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
@@ -52,6 +52,10 @@
           "problem": { "type": "string", "description": "One or two sentences." },
           "failure_scenario": { "type": "string", "description": "Concrete inputs or state that lead to the failure." },
           "fix": { "type": "string", "description": "The concrete change, preferring the simplest one." },
+          "related": {
+            "type": "string",
+            "description": "Other places a correct fix must keep consistent: headings of the target, or file plus heading or line for anything outside it (docs/design/x.md §Retries, src/a.ts:40). Empty string if none."
+          },
           "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
         }
       }

@@ -34,9 +34,9 @@ answers() {  # answers DIR JSON... — answer-1.json, answer-2.json, ...
   for j in "$@"; do printf '%s\n' "$j" > "$d/answer-$i.json"; i=$((i + 1)); done
   export MOCK_ANSWERS="$d"
 }
-finding() {  # finding BLOCKING [INTRODUCED_BY]
-  printf '{"severity":"high","blocking":%s,"origin":"%s","introduced_by":"%s","location":"a.txt:1","problem":"p","failure_scenario":"f","fix":"x","confidence":"high"}' \
-    "$1" "$([[ -n "${2:-}" ]] && echo introduced_by_fix || echo new_area)" "${2:-}"
+finding() {  # finding BLOCKING [INTRODUCED_BY [RELATED]]
+  printf '{"severity":"high","blocking":%s,"origin":"%s","introduced_by":"%s","location":"a.txt:1","problem":"p","failure_scenario":"f","fix":"x","related":"%s","confidence":"high"}' \
+    "$1" "$([[ -n "${2:-}" ]] && echo introduced_by_fix || echo new_area)" "${2:-}" "${3:-}"
 }
 new_repo() {
   local d="$T/repo-$RANDOM$RANDOM"; mkdir -p "$d"
@@ -44,6 +44,9 @@ new_repo() {
   echo "$d"
 }
 prompt_of() { cat "$MOCK_STATE/prompt-${1:-1}"; }
+prompt_of_pass() {  # prompt_of_pass NAME — the prompt of a two-pass round's NAME pass
+  local f; for f in "$MOCK_STATE"/prompt-*; do grep -qx "# Pass: $1" "$f" && { cat "$f"; return; }; done; return 1
+}
 args_of() { cat "$MOCK_STATE/args-${1:-1}"; }
 
 # --- usage -------------------------------------------------------------------------------
@@ -54,27 +57,47 @@ run plan;                  check "plan without --doc is refused" test "$RC" -eq 
 run code --preset design;  check "--preset design points to api" grep -q 'preset api' <<<"$OUT"
 run code --full-rounds 1,x; check "a bad --full-rounds is a usage error" test "$RC" -eq 2
 run code --full-rounds 0;  check "--full-rounds 0 is a usage error" test "$RC" -eq 2
+run code --passes 3;       check "--passes 3 is a usage error" test "$RC" -eq 2
 
 # --- plan outside git; review section stripped; work dir ----------------------------------
 
 P="$T/outside/plan.md"; mkdir -p "$T/outside"
 printf '# Plan\n\nDo the thing.\n\n## Plan reviews\n\n- Codex round 1: SECRET-REVIEW-TEXT\n\n### details\nmore\n' > "$P"
 unset MOCK_ANSWERS
-run plan --doc "$P"
+cd "$T/outside"
+run plan --doc "$P" --passes 1
 check "plan outside git succeeds" test "$RC" -eq 0
 check "no findings is APPROVE" grep -q '^VERDICT: APPROVE' <<<"$OUT"
 check "outside git passes --skip-git-repo-check" grep -qx -- '--skip-git-repo-check' <(args_of)
 check "the review section is stripped" bash -c '! grep -q SECRET-REVIEW-TEXT "$1" && grep -q "Do the thing" "$1"' _ "$MOCK_STATE/prompt-1"
 check "web search off and read-only" bash -c 'grep -qx "web_search=\"disabled\"" "$1" && grep -qx read-only "$1"' _ "$MOCK_STATE/args-1"
 check "effort is left to Codex's config by default" bash -c '! grep -q model_reasoning_effort "$1"' _ "$MOCK_STATE/args-1"
-run plan --doc "$P" --effort HIGH
+run plan --doc "$P" --effort HIGH --passes 1
 check "--effort is passed to Codex" grep -qx 'model_reasoning_effort=high' <(args_of)
 check "round-1 budget is 6" grep -q 'at most 6 shell commands' <(prompt_of)
 check "round cap defaults to 5" grep -q 'round 1 of 5,' <<<"$OUT"
+run plan --doc "$P"
+check "plan reviews default to one pass and full rounds [1,3]" \
+  test "$(jq -c '[.passes, .full_rounds]' "$CODEX_REVIEW_DIR/$(review_id)/meta.json")" = '[1,[1,3]]'
 
 (unset TMPDIR CODEX_REVIEW_DIR; export MOCK_STATE="$T/mock-tmpdir"; out="$("$SCRIPT" plan --doc "$P" 2>&1)"; rc=$?
  id="$(sed -n 's/^REVIEW_ID: //p' <<<"$out")"; [[ -n "$id" ]] && rm -rf "/tmp/codex-reviews/$id"; [[ $rc -eq 0 && "$out" == *"SAVED: /tmp/codex-reviews/"* ]])
 check "TMPDIR and CODEX_REVIEW_DIR unset fall back to /tmp" test $? -eq 0
+cd "$HERE"
+
+# A plan outside any repo is reviewed against the repo it is run from: rules and named files included.
+R="$(new_repo)"; mkdir -p "$T/rules"; echo "CALLER-REPO-RULE" > "$T/rules/$(basename "$R").md"
+printf '# Plan\n\nChange `a.txt`.\n' > "$T/outside/named.md"
+cd "$R"
+run plan --doc "$T/outside/named.md" --passes 1; ID="$(review_id)"
+check "a plan outside git run from a repo uses that repo" \
+  test "$(jq -c '[.in_git, .doc_in_repo, .workdir]' "$CODEX_REVIEW_DIR/$ID/meta.json")" = "[1,0,\"$(git -C "$R" rev-parse --show-toplevel)\"]"
+check "... with its rules and the files the plan names" bash -c 'grep -q CALLER-REPO-RULE "$1" && grep -qx -- "- a.txt" "$1" && ! grep -qx -- --skip-git-repo-check "$2"' _ "$MOCK_STATE/prompt-1" "$MOCK_STATE/args-1"
+printf '# D\n' > "$T/outside/d.md"
+run design --doc "$T/outside/d.md" --since HEAD
+check "design --since on a doc outside the repo is refused" bash -c '[[ $1 -eq 2 && $2 == *"is outside"* ]]' _ "$RC" "$OUT"
+rm -f "$T/rules/$(basename "$R").md"
+cd "$HERE"
 
 # --- design --------------------------------------------------------------------------------
 
@@ -83,7 +106,7 @@ printf '<html>mock</html>\n' > "$R/mock.dc.html"; printf '# Handoff\n' > "$R/HAN
 run design --doc "$R/mock.dc.html";                 check "design refuses an .html doc" test "$RC" -eq 2
 run design --doc "$R/HANDOFF.md" --ref "$R/mock.dc.html"; check "design refuses an .html --ref" test "$RC" -eq 2
 (cd "$R" && printf '# Design\n\nv1\n' > design.md && git add design.md && git commit -qm d && printf '# Design\n\nv2 CHANGED\n' > design.md)
-run design --doc "$R/design.md" --since HEAD
+run design --doc "$R/design.md" --since HEAD --passes 1
 check "design --since succeeds" test "$RC" -eq 0
 check "--since adds the change under review" bash -c 'grep -q "<change_under_review>" "$1" && grep -q "^+v2 CHANGED" "$1"' _ "$MOCK_STATE/prompt-1"
 check "design uses the design prompt" grep -q 'Review type: design document' <(prompt_of)
@@ -153,7 +176,7 @@ R="$(new_repo)"
 run design --doc "$R/d.md" --since HEAD
 check "--since with no change exits 3" test "$RC" -eq 3
 (cd "$R" && git stash pop -q && printf '# D\n\nbody\n\nnew paragraph\n\n## Review log\n\n- round 1\n' > d.md)
-run design --doc "$R/d.md" --since HEAD
+run design --doc "$R/d.md" --since HEAD --passes 1
 check "--since sees a real change next to a review log" grep -q '^+new paragraph' <(prompt_of)
 check "--since is pinned to a commit" grep -q '"since": "[0-9a-f]\{40\}"' "$CODEX_REVIEW_DIR/$(review_id)/meta.json"
 
@@ -320,6 +343,69 @@ check "--last-commit never offers an extra round" bash -c '[[ $1 != *"--extra-ro
 ID="$(review_id)"; echo "R1-1: declined: x" > "$T/r"
 run_more again "$ID" --response "$T/r" --extra-rounds 1
 check "--extra-rounds is refused for a fixed target" test "$RC" -eq 2
+cd "$HERE"; unset MOCK_ANSWERS
+
+# --- two passes in round 1 ------------------------------------------------------------------
+
+R="$(new_repo)"; cd "$R"
+printf '# Plan\n\nChange `a.txt`.\n' > "$T/outside/two.md"; printf 'REF-BODY\n' > "$T/outside/ref.md"
+mkdir -p "$T/ans-pass"
+echo "{\"summary\":\"C\",\"prior\":[],\"findings\":[$(finding true "" "docs/x.md §Retries")]}" > "$T/ans-pass/pass-contracts.json"
+echo "{\"summary\":\"L\",\"prior\":[],\"findings\":[$(finding true)]}" > "$T/ans-pass/pass-logic.json"
+export MOCK_ANSWERS="$T/ans-pass"
+run plan --doc "$T/outside/two.md" --ref "$T/outside/ref.md" --passes 2; ID="$(review_id)"
+check "two passes run two Codex sessions" test "$(cat "$MOCK_STATE/calls")" -eq 2
+check "contracts gets the budget, the refs and the named files" \
+  bash -c 'p="$(cat)"; grep -q "at most 6 shell commands" <<<"$p" && grep -q REF-BODY <<<"$p" && grep -qx -- "- a.txt" <<<"$p"' < <(prompt_of_pass contracts)
+check "logic gets a third of the budget and the target, but no refs or file list" \
+  bash -c 'p="$(cat)"; grep -q "at most 2 shell commands" <<<"$p" && grep -q "^Change " <<<"$p" && ! grep -q REF-BODY <<<"$p" && ! grep -qx -- "- a.txt" <<<"$p"' < <(prompt_of_pass logic)
+check "a pass's limits come last" bash -c 'tail -4 | grep -q "^# Limits for this review"' < <(prompt_of_pass logic)
+check "the merged ledger keeps each finding's pass" test "$(jq -c 'map(.pass)' "$CODEX_REVIEW_DIR/$ID/ledger.json")" = '["contracts","logic"]'
+check "the report tags each finding with its pass" \
+  bash -c 'grep -q "^- \*\*R1-1\*\* BLOCKING, high, contracts" <<<"$1" && grep -q "^- \*\*R1-2\*\* BLOCKING, high, logic" <<<"$1"' _ "$OUT"
+check "the report says round 1 had two passes" grep -q '^Two passes: contracts (budget 6), logic (budget 2)\.$' <<<"$OUT"
+check "related shows as Keep consistent" grep -q '^  - Keep consistent: docs/x.md §Retries$' <<<"$OUT"
+check "usage is the sum of both passes" test "$(jq -c '[.input, .calls, (.passes | length)]' "$CODEX_REVIEW_DIR/$ID/usage-1.json")" = '[2000,4,2]'
+run_more status "$ID"
+check "status marks a two-pass round 1" grep -qE '^1 +full \(2 passes\) ' <<<"$OUT"
+echo more >> "$T/outside/two.md"; printf 'R1-1: fixed: x\nR1-2: fixed: y\n' > "$T/r"
+run_more again "$ID" --response "$T/r"
+check "the next round's ledger shows Keep consistent" grep -q '^  - Keep consistent: docs/x.md §Retries$' <(prompt_of 3)
+check "a follow-up lists the refs without inlining them" \
+  bash -c 'grep -qx -- "- $2" "$1" && ! grep -q REF-BODY "$1"' _ "$MOCK_STATE/prompt-3" "$(cd "$T/outside" && pwd)/ref.md"
+
+CODEX_HOME="$T/codex-home-fresh" MOCK_NO_ROLLOUT_PASS=logic run plan --doc "$T/outside/two.md" --passes 2
+check "a pass without a rollout makes the summed calls null" \
+  bash -c '[[ $1 -eq 0 && $(jq -c .calls "$2") == null ]]' _ "$RC" "$CODEX_REVIEW_DIR/$(review_id)/usage-1.json"
+run plan --doc "$T/outside/two.md" --passes 2 --full-rounds 1,3
+check "an explicit --full-rounds wins over the two-pass default" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$(review_id)/meta.json")" = '[1,3]'
+run plan --doc "$T/outside/two.md" --passes 1
+check "one pass keeps the full round 3" test "$(jq -c .full_rounds "$CODEX_REVIEW_DIR/$(review_id)/meta.json")" = '[1,3]'
+echo change >> a.txt
+run code --passes 2
+check "code --passes 2 runs two passes" bash -c '[[ $(cat "$1/calls") -eq 2 ]] && grep -qx "# Pass: logic" "$1"/prompt-*' _ "$MOCK_STATE"
+
+before="$(ls "$CODEX_REVIEW_DIR" | wc -l)"
+MOCK_FAIL_PASS=logic run plan --doc "$T/outside/two.md" --passes 2
+check "a pass out of credits fails the round (6)" test "$RC" -eq 6
+start=$(date +%s)
+MOCK_HANG_PASS=logic CODEX_REVIEW_TIMEOUT=2s run plan --doc "$T/outside/two.md" --passes 2
+check "a hung pass times the round out (124), promptly" bash -c '[[ $1 -eq 124 && $2 -lt 20 ]]' _ "$RC" "$(( $(date +%s) - start ))"
+check "failed passes save no state" test "$(ls "$CODEX_REVIEW_DIR" | wc -l)" -eq "$before"
+CODEX_REVIEW_TIMEOUT=abc run plan --doc "$T/outside/two.md"
+check "a bad CODEX_REVIEW_TIMEOUT exits 2 before any Codex call" bash -c '[[ $1 -eq 2 && ! -e "$2/calls" ]]' _ "$RC" "$MOCK_STATE"
+cd "$HERE"; unset MOCK_ANSWERS
+
+# The stable instructions are the same in every round (cache-friendly); the limits come last.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-prefix" "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}"
+run code; ID="$(review_id)"
+echo more >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --response "$T/r"
+N=$(( $(grep -n -m1 '^# What to review' "$MOCK_STATE/prompt-1" | cut -d: -f1) - 1 ))
+check "every round starts with the same stable instructions" \
+  test "$(head -n "$N" "$MOCK_STATE/prompt-1")" = "$(head -n "$N" "$MOCK_STATE/prompt-2")"
+check "the limits come last in every round" \
+  bash -c 'tail -4 "$1" | grep -q "^# Limits for this review" && tail -4 "$2" | grep -q "^# Limits for this review"' _ "$MOCK_STATE/prompt-1" "$MOCK_STATE/prompt-2"
 cd "$HERE"; unset MOCK_ANSWERS
 
 # --- failures never change state ---------------------------------------------------------

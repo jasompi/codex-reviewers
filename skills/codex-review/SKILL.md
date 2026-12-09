@@ -21,14 +21,27 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 - The script inlines the target and gives Codex a command budget. **Don't hand-write `codex exec` calls**, and never
   `codex exec resume`.
 - Follow-ups are fresh sessions that see only the current version, the delta and the ledger. Most check only the
-  fixes and what they changed; a **full round** (round 3 by default) also re-reviews the whole current version, to
-  catch what round 1 missed.
+  fixes and what they changed. A **full round** (round 3 by default) also re-reviews the whole current version, to
+  catch what round 1 missed. In past reviews about half of those misses were conformance to a parent document or to
+  existing code.
+- **`--passes 2` (opt-in)** runs round 1 as two independent passes at once: *contracts* checks the work against the
+  `--ref` documents, the repo's rules and the existing code it touches; *logic* checks its own state, ordering,
+  failure paths and contradictions. It then drops the full round 3, since the second pass has taken that second
+  look. In an A/B replay it found 5 of 9 blockers that past round 1s had missed (one pass: 3), at the same wall time
+  but 1.6–2.3× round 1's tokens. Suggest it for a high-stakes design doc or plan; don't use it by default.
 - One blocking bar for every round: a concrete failure in normal use, or a broken stated invariant.
 - **Fix rules (yours).** These matter as much as the prompts:
   1. Spell every fix out completely. A vague fix ("add a guard", "handle the race") is what the next round probes.
   2. **Prefer cutting scope, stating a limit, or deferring to implementation over adding a new mechanism.** Each new
      mechanism is new surface for the next round.
-  3. Before `again`, re-read the whole plan or diff once for contradictions your edits introduced.
+  3. **Keep every fix consistent.** Most blockers a fix causes are "the new X contradicts §Y". Before `again`:
+     - check every place a finding lists under "Keep consistent", and edit the ones inside the target under review;
+     - search the target (grep) for the terms each fix changes (names, states, rules, numbers) and reconcile every
+       hit;
+     - re-read the whole plan or diff once for contradictions your edits introduced.
+  4. **The loop edits only the target**, never a `--ref` document or another file. If the thing that is wrong is
+     another file, leave the finding open and ask the user whether to decline it or to correct that file as a
+     separate change with its own review. A decline then carries the user's reason.
 
 ## 1. Pick the type and scope
 
@@ -40,6 +53,10 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 | staged changes / this branch / some files | `codex-review code --staged` / `--branch [BASE]` / `--files P…` |
 | the last commit / a range (single round) | `codex-review code --last-commit` / `--range A..B` |
 
+- **Run it from the project's root.** A plan outside the repo (e.g. in `~/.claude/plans`) is reviewed against the
+  repo you run it from: its rules, and the files the plan names.
+- **Pass what the work must agree with as `--ref`**: the parent design, the spec, the design a plan carries out.
+  Round 1 checks the target against them; follow-ups get their paths to verify fixes.
 - Generated UI mocks (`.html`) are never sent: pass only the handwritten HANDOFF doc. The script refuses `.html` for
   `design`.
 - Add `--focus "…"` for the user's specific worry.
@@ -47,7 +64,10 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
 - Add `--level "…"` to set strictness (e.g. "dev tool: only normal use matters").
 - Add `--max-rounds N` when the user names a cap. The default is 5. You never raise the cap yourself; only the user
   can, by asking for more rounds (see "Extra rounds" in §4).
-- Add `--full-rounds LIST` only when asked (default `1,3`; `--full-rounds 1` means no extra full round).
+- Add `--passes 2` when the user asks for it, or agrees to it for a high-stakes doc (the default is 1). With two
+  passes, `--budget` is the contracts pass's (default 6) and the logic pass gets a third of it.
+- Add `--full-rounds LIST` only when asked. The default is `1,3` with one pass and `1` with two; `--full-rounds 1`
+  means no extra full round.
 - Pass `--model` or `--effort` only when asked (by default both come from the user's Codex config).
 
 ## 2. Run it
@@ -93,8 +113,10 @@ Exit codes:
 2. Round cap reached (exit 5): stop. Report `REQUEST_CHANGES` and the open IDs honestly, and tell the user they can
    ask for an extra round, which only verifies the fixes. If a standing rule says to fold the last findings in, do
    so and say they are unverified by Codex.
-3. `CHAIN` is not `none`: a blocker came from a fix that itself came from a fix. Stop patching, and offer the user a
-   cut or simplification of that area.
+3. `CHAIN` is not `none`: a blocker came from a fix that itself came from a fix. **The chain rule:** don't patch the
+   newest symptom. Rework that area at its root, so the rule is stated once, in one place, and the other sections
+   refer to it. Say that you did, then go on to step 4 with the rounds that are left. Stop for the user only when the
+   only fix is a scope cut, since scope cuts are the user's call.
 4. Otherwise:
    - fold the fixes in, following the fix rules;
    - write a response file with one line per open finding:
@@ -103,7 +125,11 @@ Exit codes:
      R1-3: declined: <why it doesn't meet the blocking bar, or why it's out of scope>
      R1-4: deferred: <where it will be handled, e.g. the phase plan>
      ```
+   - with `--passes 2`, a problem both round-1 passes reported under two IDs is fixed once and answered for both
+     (`R1-5: fixed: same change as R1-2`);
    - run `codex-review again <REVIEW_ID> --response <file>`. Put the response file in the scratchpad, not the repo.
+     In plan mode, where only the plan file may be edited, put the response lines in the plan's `## Plan reviews`
+     section and pass the plan itself as `--response`: the script strips that section from what it sends.
      When `NEXT_ROUND` is `full`, tell the user the next round re-reviews everything and costs about as much as
      round 1.
 
@@ -125,17 +151,16 @@ a blocker you think is serious. When the user asks for more rounds after the cap
    and is never a full re-review, even on a round listed in `--full-rounds`. A new blocker that none of this
    round's fixes caused is recorded as non-blocking and marked "outside the extra round's scope". If one looks
    serious, offer a new review rather than more rounds.
-4. If it ends with exit 5 again, stop and report as in step 2. If an ID stays open through an extra round, or
-   `CHAIN` is not `none`, offer to cut or simplify that area instead of running another round.
+4. The cap check still comes first: if it ends with exit 5 again, stop and report as in step 2. If `CHAIN` is not
+   `none` and rounds the user authorised are left, apply the chain rule (§4 step 3) before the next one.
 
 ## 5. Report
 
-For each round, report the verdict, the number of new blockers, the tokens and the time, and say when it was an
-extra round. At the end, report the
-final verdict, the open IDs and the non-blocking (deferred) findings. `codex-review status <ID>` prints the per-round
-table and totals, and warns when the target changed after the reviewed snapshot. For plans, add these to the plan's
-`## Plan reviews` section (the script strips that section from what it sends), only when you are authorised to edit
-the plan.
+For each round, report the verdict, the number of new blockers, the tokens and the time. Say when it was an extra
+round, and, with two passes, which pass found each round-1 blocker. At the end, report the final verdict, the open
+IDs and the non-blocking (deferred) findings. `codex-review status <ID>` prints the per-round table and totals, and
+warns when the target changed after the reviewed snapshot. For plans, add these to the plan's `## Plan reviews`
+section (the script strips that section from what it sends), only when you are authorised to edit the plan.
 
 ## Setup and troubleshooting
 

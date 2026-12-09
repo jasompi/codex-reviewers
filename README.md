@@ -32,12 +32,16 @@ So the plugin:
 
 1. **Inlines the target and caps exploration.** The plan, design doc or diff goes into the prompt, with the files it
    names listed. Codex may run at most 6 shell commands in a full round and 3 in other follow-ups (`--budget`).
-   Web search is off (`-c web_search="disabled"`).
+   Web search is off (`-c web_search="disabled"`). A plan outside any repo (Claude Code keeps plans in
+   `~/.claude/plans`) is reviewed against the repo you run the script from, so Codex gets that repo's rules and the
+   files the plan names. The stable instructions come first and the round's limits last, so every round of a
+   review shares a cacheable prefix.
 2. **Runs fresh, compact follow-ups, never `resume`.** Round N sees only:
    - the current version (minus a `## Plan reviews` section);
    - a `diff -u` delta since the last round;
-   - a ledger of open findings, each with the last round's verdict on it and the author's response (`fixed` /
-     `declined: why` / `deferred: why`).
+   - a ledger of open findings, each with the last round's verdict on it, the places a fix must keep consistent,
+     and the author's response (`fixed` / `declined: why` / `deferred: why`);
+   - the paths of the `--ref` documents, to read only where a fix needs checking.
 
    It verifies each ledger item, and reviews only the changed text and what that text affects. The exception is
    a **full round** (`--full-rounds`, default rounds 1 and 3): it also re-reviews the whole current version with
@@ -49,8 +53,10 @@ So the plugin:
    most 3 per round) and goes on a deferred list. Design-doc reviews never block on implementation detail.
 4. **Computes the verdict in the script.** Codex answers in a strict JSON schema (`--output-schema`). The script
    assigns stable IDs, keeps a `fixed` claim open until Codex verifies it, and says APPROVE only when no blocker is
-   open. A finding whose fix caused a finding whose fix caused it is reported as a `CHAIN`, the signal to simplify
-   instead of patching again.
+   open. Each finding names the other places a correct fix must keep consistent (`related`, shown as "Keep
+   consistent"), because most blockers a fix causes are "the new X contradicts §Y". A finding whose fix caused a
+   finding whose fix caused it is reported as a `CHAIN`, the signal to rework that area at its root instead of
+   patching again.
 5. **Caps rounds** (`--max-rounds`, default 5) and reports the last verdict honestly (exit 5). Only you can go past
    the cap: `again … --extra-rounds N`. A round past the cap is an **extra round**. It checks only each open
    finding's fix, against the last round's note on it, and what the fix changed, with the follow-up budget, and it
@@ -59,9 +65,21 @@ So the plugin:
 6. **Uses your Codex model and reasoning effort** (`~/.codex/config.toml`) unless `--model` or `--effort` is given.
 7. **Measures every round:** input, cached, output and reasoning tokens, the model-call count and the wall time,
    per round and in total (`codex-review status`).
+8. **Offers a two-pass round 1** (`--passes 2`, opt-in). Two independent passes run at once:
+   - *contracts* checks the work against the `--ref` documents, the repo's rules and the existing code it touches;
+   - *logic* checks its own state, ordering, failure paths and contradictions, with a third of the budget and no
+     references.
 
-The skill also tells Claude how to fix: spell every fix out completely, prefer cutting scope or stating a limit over
-adding a mechanism, and re-read for contradictions before the next round.
+   The full round 3 is then dropped. In an A/B replay of three past reviews, two passes found 5 of 9 blockers that
+   the original round 1s had missed until a later full round (one pass: 3), at the same wall time, but they cost
+   1.6–2.3× round 1's uncached tokens. That is why one pass stays the default.
+
+The skill also tells Claude how to fix:
+- spell every fix out completely;
+- prefer cutting scope or stating a limit over adding a mechanism;
+- check every "Keep consistent" place and grep for the terms a fix changes;
+- edit only the target, leaving a fault in another file to the user;
+- re-read for contradictions before the next round.
 
 ## Requirements
 
@@ -97,10 +115,12 @@ match only the bare command, run without `cd`, `&&`, pipes or redirects. The ski
 ## Use
 
 In Claude Code, ask in words ("ask codex to review the plan", "codex review my changes", "have codex check the
-design doc"), or use `/codex-reviewers:codex-review [plan|design|code] …`. The script by hand:
+design doc"), or use `/codex-reviewers:codex-review [plan|design|code] …`. Run the script from the project's root.
+By hand:
 
 ```bash
 codex-review plan   --doc PLAN.md
+codex-review plan   --doc PLAN.md --ref docs/design/thing.md --passes 2   # two passes for a high-stakes plan
 codex-review design --doc docs/design/thing.md --since main     # round 1 frames the doc's changes since main
 codex-review code                                               # uncommitted changes (default)
 codex-review code --branch main --preset security
@@ -118,8 +138,9 @@ R1-4: deferred: exact retry limits belong to the phase plan
 ```
 
 Options: `--focus TEXT`, `--preset security|architecture|api|test`, `--level TEXT` (e.g. "dev tool: normal use
-only"), `--rules FILE`, `--max-rounds N`, `--full-rounds LIST` (default `1,3`; round 1 is always full),
-`--budget N`, `--model M`, `--effort minimal|low|medium|high|xhigh`.
+only"), `--rules FILE`, `--max-rounds N`, `--passes 1|2` (default 1), `--full-rounds LIST` (default `1,3`
+with one pass and `1` with two; round 1 is always full), `--budget N` (with two passes, the contracts pass's; logic
+gets a third), `--model M`, `--effort minimal|low|medium|high|xhigh`.
 `--last-commit` and `--range` are fixed targets, so their reviews are single-round; use `--branch` to iterate.
 
 Project review rules can live in `~/.config/codex-reviewers/<repo folder name>.md`. The automatic lookup never

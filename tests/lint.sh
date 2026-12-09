@@ -25,10 +25,15 @@ jq -e '
     else true end;
   strict' schemas/review.schema.json >/dev/null || { echo "schema is not strict-mode safe"; fail=1; }
 for p in prompts/_common.md prompts/plan.md prompts/design.md prompts/code.md prompts/followup.md \
-         prompts/full.md prompts/extra.md \
+         prompts/full.md prompts/extra.md prompts/_limits.md prompts/passes/contracts.md prompts/passes/logic.md \
          prompts/presets/security.md prompts/presets/architecture.md prompts/presets/api.md prompts/presets/test.md; do
   [[ -s "$p" ]] || { echo "missing prompt: $p"; fail=1; }
 done
-grep -q '{{BUDGET}}' prompts/_common.md || { echo "_common.md lost its {{BUDGET}} placeholder"; fail=1; }
+for ph in '{{BUDGET}}' '{{MAX_NONBLOCKING}}'; do
+  grep -qF "$ph" prompts/_limits.md || { echo "_limits.md lost its $ph placeholder"; fail=1; }
+  ! grep -qF "$ph" prompts/_common.md || { echo "_common.md has $ph: round-specific limits belong in _limits.md"; fail=1; }
+done
+grep -qx '# Pass: contracts' prompts/passes/contracts.md && grep -qx '# Pass: logic' prompts/passes/logic.md \
+  || { echo "a pass prompt lost its '# Pass: <name>' line"; fail=1; }
 [[ $fail -eq 0 ]] && echo "lint ok"
 exit $fail

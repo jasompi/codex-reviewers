@@ -25,9 +25,18 @@
 #                --rules FILE              project review rules (exactly this file; the default lookup
 #                                          is ~/.config/codex-reviewers/<repo>.md, never the checkout)
 #                --max-rounds N            default 5
-#                --full-rounds LIST        rounds that re-review everything, e.g. 1,3 (default 1,3;
-#                                          round 1 always does; the others check fixes and the delta)
-#                --budget N                shell commands Codex may run in a full round (default 6)
+#                --passes N                1 or 2: round 1 as one pass, or as two independent passes run at
+#                                          once, "contracts" (the refs, the repo's rules, the existing code)
+#                                          and "logic" (the work's own state, order, failure paths)
+#                                          (default 1; 2 costs about twice round 1's tokens)
+#                --full-rounds LIST        rounds that re-review everything, e.g. 1,3 (default 1 with two
+#                                          passes, 1,3 with one; round 1 always does; the others check fixes
+#                                          and the delta)
+#                --budget N                shell commands Codex may run in a full round (default 6); with two
+#                                          passes it is the contracts pass's, and logic gets a third of it
+#
+#   plan and design docs outside a git repository are reviewed against the repository you run this
+#   from, so run it from the project's root.
 #                --model M                 a Codex model id (default: Codex's configured one)
 #                --effort E                minimal|low|medium|high|xhigh (default: Codex's configured one)
 #
@@ -99,6 +108,20 @@ to_seconds() {
     *)  echo "$1" ;;
   esac
 }
+
+# check_timeout — sets TIMEOUT_SECS from CODEX_REVIEW_TIMEOUT, or exits 2. Called before any Codex run.
+TIMEOUT_SECS=""
+check_timeout() {
+  TIMEOUT_SECS="$(to_seconds "${CODEX_REVIEW_TIMEOUT:-15m}" 2>/dev/null)"
+  [[ "$TIMEOUT_SECS" =~ ^[0-9]+$ && $TIMEOUT_SECS -gt 0 ]] || die "bad CODEX_REVIEW_TIMEOUT '${CODEX_REVIEW_TIMEOUT:-}'"
+}
+
+# default_passes TYPE — round 1's passes when --passes is not given. One for every type: in an A/B
+# replay two passes found more (5 of 9 known misses vs 3) but cost 1.6-2.3x round 1's uncached tokens.
+default_passes() { echo 1; }
+
+# logic_budget BUDGET — the logic pass's command budget: a third of the contracts pass's, rounded up.
+logic_budget() { echo $(( ($1 + 2) / 3 )); }
 
 # --- capture: writes the review target, as text, to $1 ----------------------------------
 
@@ -219,8 +242,9 @@ emit_block() {
   echo "</$tag>"
 }
 
-common_prompt() {  # $1 = budget
-  sed -e "s/{{BUDGET}}/$1/g" -e "s/{{MAX_NONBLOCKING}}/$MAX_NONBLOCKING/g" "$PROMPTS/_common.md"
+# common_prompt — the stable instructions, byte-identical in every round of a review (cache-friendly).
+common_prompt() {
+  cat "$PROMPTS/_common.md"
   echo; cat "$PROMPTS/$TYPE.md"
   if [[ -n "$PRESET" ]]; then echo; cat "$PROMPTS/presets/$PRESET.md"; fi
   if [[ -n "$RULES_FILE" ]]; then echo; echo "# Project review rules"; echo; cat "$RULES_FILE"; fi
@@ -228,20 +252,58 @@ common_prompt() {  # $1 = budget
   if [[ -n "$FOCUS" ]]; then echo; echo "# The requester's focus"; echo; echo "$FOCUS"; fi
 }
 
+# round1_prompt PASS SNAPSHOT SINCE_DIFF DESC — round 1's prompt for one pass (main, contracts or logic).
+# Stable instructions first, then the pass, then the target; the logic pass gets no refs or file list.
+round1_prompt() {
+  local pass="$1" snap="$2" since_diff="$3" desc="$4" budget="$BUDGET" maxnb="$MAX_NONBLOCKING" refs i
+  INLINE_LEFT=$INLINE_LIMIT
+  common_prompt
+  if [[ "$pass" != main ]]; then echo; cat "$PROMPTS/passes/$pass.md"; maxnb=2; fi
+  [[ "$pass" != logic ]] || budget="$(logic_budget "$BUDGET")"
+  echo
+  echo "# What to review"
+  echo
+  echo "Target: $desc"
+  echo "Repository root (your working directory): $WORKDIR"
+  if [[ "$pass" != logic ]]; then
+    refs="$(referenced_files "$snap")"
+    if [[ -n "$refs" ]]; then
+      echo; echo "Files the target names (read only what you need to check a claim):"; echo "$refs" | sed 's/^/- /'
+    fi
+  fi
+  if [[ -n "$SINCE" ]]; then
+    echo; echo "Review the change below (since $SINCE) in the context of the whole document that follows it."
+    echo; emit_block change_under_review "$since_diff"
+  fi
+  echo
+  emit_block review_target "$snap"
+  if [[ "$pass" != logic ]]; then
+    for i in ${REFS[@]+"${!REFS[@]}"}; do
+      echo; echo "Reference (context only, not under review): ${REFS[$i]}"
+      emit_block reference "${REFS[$i]}"
+    done
+  fi
+  limits_prompt "$budget" "$maxnb"
+}
+
+# limits_prompt BUDGET MAX_NONBLOCKING — the round-specific limits, always last in a prompt.
+limits_prompt() {
+  echo; sed -e "s/{{BUDGET}}/$1/g" -e "s/{{MAX_NONBLOCKING}}/$2/g" "$PROMPTS/_limits.md"
+}
+
 # --- running codex ------------------------------------------------------------------------
 
 # run_codex PROMPT_FILE OUT_JSON EVENTS ERR — runs one Codex turn under a watchdog.
 # Sets RUN_SECONDS. Returns 0, 6 (credits), 124 (timeout) or 1.
 run_codex() {
-  local prompt="$1" out="$2" events="$3" err="$4" secs cpid wpid status start flag="$WORK/timed-out"
+  local prompt="$1" out="$2" events="$3" err="$4" secs="$TIMEOUT_SECS" cpid wpid status start
+  local flag; flag="$(dirname "$out")/timed-out"  # per run, so parallel passes can't share it
   local args=(exec --json --sandbox read-only -C "$WORKDIR"
               -c 'web_search="disabled"' --output-schema "$SCHEMA" -o "$out")
   [[ -n "$EFFORT" ]] && args+=(-c "model_reasoning_effort=$EFFORT")
   [[ $IN_GIT -eq 1 ]] || args+=(--skip-git-repo-check)
   [[ -n "$MODEL" ]] && args+=(-m "$MODEL")
   args+=(-)
-  secs="$(to_seconds "${CODEX_REVIEW_TIMEOUT:-15m}")"
-  [[ "$secs" =~ ^[0-9]+$ && $secs -gt 0 ]] || die "bad CODEX_REVIEW_TIMEOUT '${CODEX_REVIEW_TIMEOUT:-}'"
   rm -f "$flag"
   start=$(date +%s)
   "$CODEX_BIN" "${args[@]}" < "$prompt" > "$events" 2> "$err" &
@@ -344,6 +406,10 @@ render() {
     echo "# Codex $(jq -r .type "$meta") review, round $n of $max$tag: $verdict"
     echo
     echo "Target: $(jq -r .desc "$meta")"
+    if [[ $n -eq 1 && $(jq -r '.passes // 1' "$meta") -eq 2 ]]; then
+      echo
+      echo "Two passes: contracts (budget $(jq -r .budget "$meta")), logic (budget $(logic_budget "$(jq -r .budget "$meta")"))."
+    fi
     echo
     jq -r '.summary' "$dir/round-$n.json"
     if [[ $n -gt 1 ]]; then
@@ -361,7 +427,7 @@ render() {
       [ .[] | select(.round == $n) ] as $new
       | if ($new | length) == 0 then "None." else
           ($new | sort_by(if .blocking then 0 else 1 end, ({"critical":0,"high":1,"medium":2,"low":3}[.severity]))[]
-           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if .out_of_scope then ", outside the extra round'"'"'s scope" elif .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" elif .origin == "missed_earlier" and .round > 1 then ", missed earlier" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))")
+           | "- **\(.id)** \(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)\(if (.pass // "") != "" then ", \(.pass)" else "" end)\(if .out_of_scope then ", outside the extra round'"'"'s scope" elif .introduced_by != "" then ", introduced by the fix for \(.introduced_by)" elif .origin == "missed_earlier" and .round > 1 then ", missed earlier" else "" end) [`\(.location)`]: \(.problem)\n  - Failure: \(.failure_scenario)\n  - Fix: \(.fix) (confidence \(.confidence))\(if (.related // "") != "" then "\n  - Keep consistent: \(.related)" else "" end)")
         end' "$ledger"
     if jq -e --argjson n "$n" 'any(.[]; .round == $n and .out_of_scope == true)' "$ledger" >/dev/null; then
       echo
@@ -402,7 +468,7 @@ default_base() {
 start_review() {
   TYPE="$1"; shift
   SCOPE=""; DOC=""; SINCE=""; BASE=""; RANGE=""; FOCUS=""; PRESET=""; LEVEL=""; RULES_FILE=""
-  MODEL=""; EFFORT=""; BUDGET=6; MAX_ROUNDS=5; FULL_ROUNDS="1,3"
+  MODEL=""; EFFORT=""; BUDGET=6; MAX_ROUNDS=5; FULL_ROUNDS=""; PASSES=""
   FILES=(); REFS=()
   need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
   set_scope() { [[ -z "$SCOPE" || "$SCOPE" == "$1" ]] || die "only one scope allowed (got --$SCOPE and --$1)"; SCOPE="$1"; }
@@ -423,6 +489,7 @@ start_review() {
       --rules)        need_value "$@"; RULES_FILE="$2"; shift 2 ;;
       --max-rounds)   need_value "$@"; MAX_ROUNDS="$2"; shift 2 ;;
       --full-rounds)  need_value "$@"; FULL_ROUNDS="${2// /}"; shift 2 ;;
+      --passes)       need_value "$@"; PASSES="$2"; shift 2 ;;
       --budget)       need_value "$@"; BUDGET="$2"; shift 2 ;;
       --model)        need_value "$@"; MODEL="$2"; shift 2 ;;
       --effort)       need_value "$@"; EFFORT="$(lower "$2")"; shift 2 ;;
@@ -435,6 +502,10 @@ start_review() {
   case "$EFFORT" in ""|minimal|low|medium|high|xhigh) ;; *) die "unknown effort '$EFFORT' (minimal|low|medium|high|xhigh)" ;; esac
   [[ "$MAX_ROUNDS" =~ ^[1-9][0-9]*$ ]] || die "--max-rounds must be a positive number"
   [[ "$BUDGET" =~ ^[0-9]+$ ]] || die "--budget must be a number"
+  [[ -n "$PASSES" ]] || PASSES="$(default_passes "$TYPE")"
+  [[ "$PASSES" == 1 || "$PASSES" == 2 ]] || die "--passes must be 1 or 2"
+  # Without --full-rounds, the second look is round 1's second pass, or else a full round 3.
+  if [[ -z "$FULL_ROUNDS" ]]; then if [[ $PASSES -eq 2 ]]; then FULL_ROUNDS=1; else FULL_ROUNDS=1,3; fi; fi
   [[ "$FULL_ROUNDS" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "--full-rounds takes round numbers separated by commas, e.g. 1,3"
   FULL_ROUNDS="$(jq -c -n --arg s "$FULL_ROUNDS" '$s | split(",") | map(tonumber) + [1] | unique')"  # round 1 is always full
 
@@ -457,7 +528,7 @@ start_review() {
     MAX_ROUNDS=1  # a fixed target can't change between rounds; use --branch to iterate
   fi
 
-  need_tools; need_codex
+  need_tools; need_codex; check_timeout
 
   # Resolve every path the caller gave against the directory they ran us from, before any cd.
   local i
@@ -472,20 +543,27 @@ start_review() {
   done
   if [[ -n "$RULES_FILE" ]]; then [[ -f "$RULES_FILE" ]] || die "rules file not found: $RULES_FILE"; RULES_FILE="$(abspath "$RULES_FILE")"; fi
 
-  # Work dir: the repo root (of the document or the first path), else that folder. Always absolute.
-  local probe_dir="$PWD"
+  # Work dir: the repo root of the document or the first path; for a document outside any repo (a plan
+  # in ~/.claude/plans), the repo the caller runs us from; else that folder. Always absolute.
+  local probe_dir="$PWD" doc_in_repo=""
   [[ -n "$DOC" ]] && probe_dir="$(dirname "$DOC")"
   if [[ "$SCOPE" == files ]]; then
     if [[ -d "${FILES[0]}" ]]; then probe_dir="${FILES[0]}"; else probe_dir="$(dirname "${FILES[0]}")"; fi
   fi
   probe_dir="$(cd "$probe_dir" && pwd)"
-  if WORKDIR="$(cd "$probe_dir" && git rev-parse --show-toplevel 2>/dev/null)"; then IN_GIT=1
+  if WORKDIR="$(cd "$probe_dir" && git rev-parse --show-toplevel 2>/dev/null)"; then
+    IN_GIT=1; [[ -z "$DOC" ]] || doc_in_repo=1
+  elif [[ -n "$DOC" ]] && WORKDIR="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null)"; then
+    IN_GIT=1; doc_in_repo=0
   else
-    IN_GIT=0; WORKDIR="$probe_dir"
+    IN_GIT=0; WORKDIR="$probe_dir"; [[ -z "$DOC" ]] || doc_in_repo=0
     [[ "$TYPE" != code || "$SCOPE" == files ]] || die "not inside a git repository; use --files"
   fi
   cd "$WORKDIR" || die "cannot cd to $WORKDIR"
-  [[ -z "$SINCE" || $IN_GIT -eq 1 ]] || die "--since needs the document to be in a git repository"
+  if [[ -n "$SINCE" && "$doc_in_repo" != 1 ]]; then
+    [[ $IN_GIT -eq 1 ]] && die "--since needs the document inside the repository under review; $DOC is outside $WORKDIR"
+    die "--since needs the document to be in a git repository"
+  fi
   if [[ "$SCOPE" == branch && -z "$BASE" ]]; then BASE="$(default_base)" || die "cannot detect a base branch; pass --branch BASE"; fi
   if [[ -z "$RULES_FILE" && -f "$RULES_DIR/$(basename "$WORKDIR").md" ]]; then RULES_FILE="$RULES_DIR/$(basename "$WORKDIR").md"; fi
 
@@ -525,40 +603,52 @@ start_review() {
   name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)"
   id="$name-$TYPE-$(date +%Y%m%d-%H%M%S)-$$"
 
-  # The prompt: the stable instructions first (cache-friendly), then the target.
-  local prompt="$WORK/prompt.md"
-  INLINE_LEFT=$INLINE_LIMIT
-  {
-    common_prompt "$BUDGET"
-    echo
-    echo "# What to review"
-    echo
-    echo "Target: $desc"
-    echo "Repository root (your working directory): $WORKDIR"
-    local refs; refs="$(referenced_files "$st/snapshot-1.txt")"
-    if [[ -n "$refs" ]]; then
-      echo; echo "Files the target names (read only what you need to check a claim):"; echo "$refs" | sed 's/^/- /'
-    fi
-    if [[ -n "$SINCE" ]]; then
-      echo; echo "Review the change below (since $SINCE) in the context of the whole document that follows it."
-      echo; emit_block change_under_review "$since_diff"
-    fi
-    echo
-    emit_block review_target "$st/snapshot-1.txt"
-    for i in ${REFS[@]+"${!REFS[@]}"}; do
-      echo; echo "Reference (context only, not under review): ${REFS[$i]}"
-      emit_block reference "${REFS[$i]}"
-    done
-  } > "$prompt"
+  # Round 1 runs one pass ("main"), or two independent passes at once ("contracts" and "logic").
+  local names pass p pids="" pid prc any=0 got6=0 got124=0
+  if [[ $PASSES -eq 2 ]]; then names="contracts logic"; else names="main"; fi
+  for pass in $names; do
+    p="$WORK/pass-$pass"; mkdir -p "$p"
+    round1_prompt "$pass" "$st/snapshot-1.txt" "$since_diff" "$desc" > "$p/prompt.md"
+  done
 
-  echo "codex-review: round 1 of $MAX_ROUNDS, $TYPE review of $desc (effort=${EFFORT:-codex default}, budget=$BUDGET${MODEL:+, model=$MODEL})..." >&2
-  run_codex "$prompt" "$WORK/out.json" "$WORK/events.jsonl" "$WORK/err.log"; local rc=$?
-  [[ $rc -eq 0 ]] || exit "$rc"
+  local label="budget=$BUDGET"
+  [[ $PASSES -eq 1 ]] || label="two passes: contracts budget=$BUDGET, logic budget=$(logic_budget "$BUDGET")"
+  echo "codex-review: round 1 of $MAX_ROUNDS, $TYPE review of $desc (effort=${EFFORT:-codex default}, $label${MODEL:+, model=$MODEL})..." >&2
+  for pass in $names; do
+    p="$WORK/pass-$pass"
+    ( run_codex "$p/prompt.md" "$p/out.json" "$p/events.jsonl" "$p/err.log"; rc=$?
+      echo "$RUN_SECONDS" > "$p/secs"; exit $rc ) &
+    pids="$pids $!"
+  done
+  for pid in $pids; do  # bash 3.2 has no `wait -n`: wait for each in turn
+    wait "$pid"; prc=$?
+    case $prc in 0) ;; 6) got6=1 ;; 124) got124=1 ;; *) any=1 ;; esac
+  done
+  if [[ $got6 -eq 1 ]]; then exit 6; elif [[ $got124 -eq 1 ]]; then exit 124; elif [[ $any -eq 1 ]]; then exit 1; fi
 
-  local tid; tid="$(jq -r 'select(.type=="thread.started") | .thread_id' "$WORK/events.jsonl" | head -1)"
-  cp "$WORK/out.json" "$st/round-1.json"
-  cp "$WORK/events.jsonl" "$st/events-1.jsonl"
-  usage_json "$WORK/events.jsonl" "$tid" "$RUN_SECONDS" > "$st/usage-1.json"
+  local tid
+  for pass in $names; do
+    p="$WORK/pass-$pass"
+    tid="$(jq -r 'select(.type=="thread.started") | .thread_id' "$p/events.jsonl" | head -1)"
+    usage_json "$p/events.jsonl" "$tid" "$(cat "$p/secs")" | jq --arg pass "$pass" '. + {pass: $pass}' > "$p/usage.json"
+  done
+  if [[ $PASSES -eq 2 ]]; then
+    jq -n --slurpfile c "$WORK/pass-contracts/out.json" --slurpfile l "$WORK/pass-logic/out.json" '
+        { summary: "Contracts: \($c[0].summary) Logic: \($l[0].summary)", prior: [],
+          findings: ([ $c[0].findings[] | . + {pass: "contracts"} ] + [ $l[0].findings[] | . + {pass: "logic"} ]) }' \
+       > "$st/round-1.json"
+    jq -s '{ input: (map(.input) | add), cached: (map(.cached) | add), output: (map(.output) | add),
+             reasoning: (map(.reasoning) | add),
+             calls: (if all(.[]; .calls != null) then (map(.calls) | add) else null end),
+             seconds: (map(.seconds) | max), thread_id: (map(.thread_id) | join(",")), passes: . }' \
+       "$WORK/pass-contracts/usage.json" "$WORK/pass-logic/usage.json" > "$st/usage-1.json"
+    cp "$WORK/pass-contracts/events.jsonl" "$st/events-1-contracts.jsonl"
+    cp "$WORK/pass-logic/events.jsonl" "$st/events-1-logic.jsonl"
+  else
+    cp "$WORK/pass-main/out.json" "$st/round-1.json"
+    jq 'del(.pass)' "$WORK/pass-main/usage.json" > "$st/usage-1.json"
+    cp "$WORK/pass-main/events.jsonl" "$st/events-1.jsonl"
+  fi
   jq --argjson n 1 '[ .findings | to_entries[] | .value + { id: "R\($n)-\(.key + 1)", round: $n,
         introduced_by: "", status: (if .value.blocking then "open" else "noted" end), response: "" } ]' \
      "$st/round-1.json" > "$st/ledger.json"
@@ -566,13 +656,15 @@ start_review() {
         --arg range "$RANGE" --arg focus "$FOCUS" --arg preset "$PRESET" --arg level "$LEVEL" \
         --arg rules "$RULES_FILE" --arg model "$MODEL" --arg effort "$EFFORT" --arg workdir "$WORKDIR" \
         --arg desc "$desc" --argjson in_git "$IN_GIT" --argjson max "$MAX_ROUNDS" --argjson budget "$BUDGET" \
-        --arg sha "$(sha256 "$st/snapshot-1.txt")" --argjson full "$FULL_ROUNDS" \
+        --arg sha "$(sha256 "$st/snapshot-1.txt")" --argjson full "$FULL_ROUNDS" --argjson passes "$PASSES" \
+        --arg doc_in_repo "$doc_in_repo" \
         --argjson files "$(printf '%s\n' ${FILES[@]+"${FILES[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
         --argjson refs "$(printf '%s\n' ${REFS[@]+"${REFS[@]}"} | jq -R . | jq -s 'map(select(length > 0))')" \
         '{type:$type, scope:$scope, doc:$doc, since:$since, base:$base, range:$range, files:$files, refs:$refs,
           focus:$focus, preset:$preset, level:$level, rules:$rules, model:$model, effort:$effort, workdir:$workdir,
           in_git:$in_git, desc:$desc, max_rounds:$max, planned_rounds:$max, full_rounds:$full, budget:$budget, round:1,
-          snapshots:{"1":$sha}}' > "$st/meta.json"
+          passes:$passes, snapshots:{"1":$sha}}
+         + (if $doc_in_repo == "" then {} else {doc_in_repo: ($doc_in_repo | tonumber)} end)' > "$st/meta.json"
   mkdir -p "$STATE_ROOT"
   mv "$st" "$STATE_ROOT/$id" || die "cannot save the review state under $STATE_ROOT"
   render "$STATE_ROOT/$id" 1
@@ -624,7 +716,7 @@ again_review() {
   done
   [[ -n "$response" && -f "$response" ]] || die "again needs --response FILE (one line per ledger item: 'R1-2: fixed: ...')"
   if [[ -n "$extra_rounds" ]] && ! [[ "$extra_rounds" =~ ^[1-9][0-9]*$ ]]; then die "--extra-rounds must be a positive number"; fi
-  need_tools; need_codex
+  need_tools; need_codex; check_timeout
   load_meta "$dir"
   local prev n; prev=$(jq -r .round "$dir/meta.json"); n=$((prev + 1))
   if [[ -n "$extra_rounds" ]]; then
@@ -666,7 +758,7 @@ again_review() {
 
   local items="$WORK/ledger-items.md"
   jq -r '.[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted"))
-         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\(if .last_check then "\n  - Last check, round \(.last_check.round) (\(.last_check.status)): \(.last_check.note)" else "" end)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
+         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\(if (.related // "") != "" then "\n  - Keep consistent: \(.related)" else "" end)\(if .last_check then "\n  - Last check, round \(.last_check.round) (\(.last_check.status)): \(.last_check.note)" else "" end)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
   local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted")) | .id ]' "$ledger")"
 
   # A full round re-reviews the whole target with round 1's budget, and is told what is already settled.
@@ -682,7 +774,7 @@ again_review() {
   local prompt="$WORK/prompt.md"
   INLINE_LEFT=$INLINE_LIMIT
   {
-    common_prompt "$budget"
+    common_prompt
     echo
     sed -e "s/{{ROUND}}/$n/g" -e "s/{{MAX_ROUNDS}}/$MAX_ROUNDS/g" -e "s/{{PLANNED_ROUNDS}}/$PLANNED_ROUNDS/g" "$PROMPTS/$round_prompt"
     echo
@@ -717,7 +809,15 @@ again_review() {
         echo; echo "Reference (context only, not under review): ${REFS[$i]}"
         emit_block reference "${REFS[$i]}"
       done
+    else
+      # Not inlined: a fix's "Keep consistent" places may sit in a reference, so name where they are.
+      local listed=0
+      for i in ${REFS[@]+"${!REFS[@]}"}; do
+        [[ $listed -eq 1 ]] || { echo; echo "References (not inlined; read only the parts you need to verify a fix):"; listed=1; }
+        echo "- ${REFS[$i]}"
+      done
     fi
+    limits_prompt "$budget" "$MAX_NONBLOCKING"
   } > "$prompt"
 
   echo "codex-review: round $n of $MAX_ROUNDS ($label), $(jq length <<<"$sent") ledger item(s) (effort=${EFFORT:-codex default}, budget=$budget)..." >&2
@@ -785,12 +885,14 @@ status_review() {
   local n; n=$(jq -r .round "$dir/meta.json")
   echo "Review $(basename "$dir"): $(jq -r .desc "$dir/meta.json")"
   echo
-  printf '%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round kind new_block input cached uncached output reasoning calls time
+  printf '%-6s %-16s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n' round kind new_block input cached uncached output reasoning calls time
   local i
   for ((i = 1; i <= n; i++)); do
-    jq -r --argjson i "$i" --arg kind "$(round_kind_in "$dir/meta.json" "$i")" --slurpfile led "$dir/ledger.json" '
+    local kind; kind="$(round_kind_in "$dir/meta.json" "$i")"
+    [[ $i -eq 1 && $(jq -r '.passes // 1' "$dir/meta.json") -eq 2 ]] && kind="full (2 passes)"
+    jq -r --argjson i "$i" --arg kind "$kind" --slurpfile led "$dir/ledger.json" '
       "\($i)|\($kind)|\([$led[0][] | select(.round == $i and .blocking)] | length)|\(.input)|\(.cached)|\(.input - .cached)|\(.output)|\(.reasoning)|\(.calls // "n/a")|\(.seconds)s"' \
-      "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-10s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 }'
+      "$dir/usage-$i.json" | awk -F'|' '{ printf "%-6s %-16s %-9s %-7s %-10s %-10s %-8s %-9s %-6s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 }'
   done
   jq -s -r '"total  -          -         \(map(.input)|add)  \(map(.cached)|add)  \(map(.input - .cached)|add)  \(map(.output)|add)  \(if all(.[]; .calls != null) then (map(.calls)|add) else "n/a" end)  \(map(.seconds)|add)s   (reasoning \(map(.reasoning)|add))"' "$dir"/usage-*.json
   echo

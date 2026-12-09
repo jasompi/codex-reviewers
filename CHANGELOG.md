@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+From the saved state of 100 reviews: 38% of blockers came after round 1. 51 were missed by round 1 (45 of them found
+only by the full round 3), and 41 were caused by fixes.
+
+- **Plan reviews get the repo.** A plan outside any git repo (Claude Code's `~/.claude/plans`) is now reviewed
+  against the repo you run the script from. Before this, every such review ran without the repo's project rules,
+  with the wrong repository root, and with no list of the files the plan names. `--since` refuses a document outside
+  the repo under review.
+- **`related` on every finding** names the other places a correct fix must keep consistent ("Keep consistent" in the
+  report and the ledger). Follow-up and extra rounds check those places, and now get the `--ref` paths (not inlined)
+  to verify them.
+- **`--passes 2` (opt-in)** runs round 1 as two independent passes at once: *contracts* checks the refs, the repo's
+  rules and the existing code; *logic* checks the work's own logic, with a third of the budget and no refs. Findings
+  are tagged by pass, usage is summed, `status` shows `full (2 passes)`, and the default full rounds become `1`. An
+  A/B replay found 5 of 9 past round-1 misses (one pass: 3) at the same wall time and 1.6–2.3× round 1's tokens, so
+  the default stays one pass.
+- **Limits at the end.** The command budget and the non-blocking cap moved from `_common.md` to `_limits.md`,
+  appended last, so the stable instructions are identical in every round and can be cached.
+- `CODEX_REVIEW_TIMEOUT` is checked before any Codex run (exit 2).
+- **Skill:**
+  - fix rules: check the "Keep consistent" places, grep for the terms a fix changes, and edit only the target;
+  - one `CHAIN` rule for normal and extra rounds: rework the root and continue;
+  - pass parent documents as `--ref`, and run from the project's root;
+  - in plan mode, the plan's `## Plan reviews` section can hold the response lines.
+
 ## 0.3.0
 
 - Extra rounds: `codex-review again ID --response FILE --extra-rounds N` raises the round cap by N, for when the

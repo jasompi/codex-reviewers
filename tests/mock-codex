@@ -3,15 +3,26 @@
 #
 # It checks the call shape the script must use, saves the prompt and arguments, and answers
 # with the next JSON file from $MOCK_ANSWERS (answer-1.json, answer-2.json, ...; default: no
-# findings). MOCK_MODE: ok (default) | hang | credits | badjson | fail.
+# findings). A two-pass round runs two mocks at once: a prompt with "# Pass: NAME" answers with
+# $MOCK_ANSWERS/pass-NAME.json when that file exists.
+#
+# MOCK_MODE: ok (default) | hang | credits | badjson | fail, for every call.
+# MOCK_FAIL_PASS=NAME, MOCK_HANG_PASS=NAME: that pass fails with out-of-credits, or hangs.
+# MOCK_NO_ROLLOUT_PASS=NAME: that pass succeeds but writes no rollout file.
 set -uo pipefail
 
 state="${MOCK_STATE:?MOCK_STATE must be set}"
 mkdir -p "$state"
+# Number the calls atomically: two passes run at once. The lock is held only around the counter.
+lock="$state/lock"
+until mkdir "$lock" 2>/dev/null; do sleep 0.05; done
+trap 'rmdir "$lock" 2>/dev/null' EXIT INT TERM
 n=$(( $(cat "$state/calls" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$state/calls"
+rmdir "$lock"; trap - EXIT INT TERM
 printf '%s\n' "$@" > "$state/args-$n"
 cat > "$state/prompt-$n"   # the prompt comes on stdin
+pass="$(sed -n 's/^# Pass: \([a-z]*\)$/\1/p' "$state/prompt-$n" | head -1)"
 
 has() { local a; for a in "${@:2}"; do [[ "$a" == "$1" ]] && return 0; done; return 1; }
 args=("$@")
@@ -25,21 +36,27 @@ has resume "${args[@]}" && { echo "mock-codex: reviews must not resume sessions"
 out=""; prev=""
 for a in "${args[@]}"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
 
+mode="${MOCK_MODE:-ok}"
+[[ -n "$pass" && "$pass" == "${MOCK_FAIL_PASS:-}" ]] && mode=credits
+[[ -n "$pass" && "$pass" == "${MOCK_HANG_PASS:-}" ]] && mode=hang
+
 tid="00000000-0000-4000-8000-00000000000$n"
 echo "Reading additional input from stdin..." >&2
-case "${MOCK_MODE:-ok}" in
+case "$mode" in
   hang)    sleep 300; exit 0 ;;
   credits) echo '{"type":"error","message":"Your workspace is out of credits."}'; echo "error: out of credits" >&2; exit 1 ;;
   fail)    echo "error: something broke" >&2; exit 1 ;;
 esac
 echo "{\"type\":\"thread.started\",\"thread_id\":\"$tid\"}"
 echo '{"type":"turn.started"}'
-if [[ -n "${CODEX_HOME:-}" ]]; then
+if [[ -n "${CODEX_HOME:-}" ]] && ! [[ -n "$pass" && "$pass" == "${MOCK_NO_ROLLOUT_PASS:-}" ]]; then
   mkdir -p "$CODEX_HOME/sessions/2026/01/01"
   printf '{"type":"token_count"}\n{"type":"token_count"}\n' > "$CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$tid.jsonl"
 fi
-if [[ "${MOCK_MODE:-ok}" == badjson ]]; then
+if [[ "$mode" == badjson ]]; then
   echo "this is not json" > "$out"
+elif [[ -n "$pass" && -n "${MOCK_ANSWERS:-}" && -f "$MOCK_ANSWERS/pass-$pass.json" ]]; then
+  cp "$MOCK_ANSWERS/pass-$pass.json" "$out"
 elif [[ -n "${MOCK_ANSWERS:-}" && -f "$MOCK_ANSWERS/answer-$n.json" ]]; then
   cp "$MOCK_ANSWERS/answer-$n.json" "$out"
 else
