@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+The two latest plan reviews ran out of rounds without an `APPROVE`. In one, each fix caused the next blocker
+(`R5-1<-R4-1<-R1-1`). In the other, one design objection stayed open for six rounds while the author kept changing
+the approach.
+
+- **Disputes go to the user.** A blocker still open after two checks, or whose decline Codex rejected, is listed as
+  `DISPUTED` with both positions (Codex's objection and last check; the author's response). New
+  `codex-review decide ID FINDING --reason TEXT` records the user's decision to accept the trade-off with no Codex
+  run: the finding stops blocking, and every later round gets it under "Decided trade-offs", never to be raised
+  again in any wording. `status` shows `DISPUTED` and `TRADEOFFS`.
+- **A stricter bar for fix-caused blockers.** Follow-up, full and extra rounds now say that a fix causes a new
+  blocker only when it breaks something concrete. An incomplete fix keeps its own item open, and looser wording is
+  non-blocking.
+- **`CHAIN` fires on the first fix-caused blocker** (`R4-1<-R1-1`), with the whole ancestry, one round earlier than
+  before. Ledger items a fix caused reach Codex with a "Fix history" line asking for a root fix or a scope cut
+  rather than another patch.
+- The full round 3 stays as it is.
+
 ## 0.4.0
 
 From the saved state of 100 reviews: 38% of blockers came after round 1. 51 were missed by round 1 (45 of them found

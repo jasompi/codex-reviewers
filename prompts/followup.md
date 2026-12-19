@@ -20,5 +20,10 @@ Your task, in this order:
 2. Review **only the changed text and what it affects** for new problems, with the same blocking bar as round 1.
    For each new finding, set `origin` and, when a fix introduced it, `introduced_by` to that ledger id. Do not
    re-survey parts of the work the delta didn't touch.
+   A fix causes a new **blocker** only when it breaks something concrete under the blocking bar: it contradicts
+   another part of the work, makes a case that worked before fail, or leads to a failure you can describe. If a fix
+   doesn't fully solve its ledger item, mark that item `open` and say what is still wrong; don't report it again as
+   a new finding. Wording that could be tighter, or a case the fix could also cover, is non-blocking.
 3. Never repeat a ledger item as a new finding. Don't re-raise a declined point unless the author's reason is wrong
    on the facts; then mark it `open` and give the evidence.
+   Never report a decided trade-off (below, when there are any) again, in any wording.

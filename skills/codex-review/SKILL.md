@@ -29,7 +29,10 @@ used 10 calls and 1.7M; a fresh compact follow-up (input inlined, a 3-command bu
   failure paths and contradictions. It then drops the full round 3, since the second pass has taken that second
   look. In an A/B replay it found 5 of 9 blockers that past round 1s had missed (one pass: 3), at the same wall time
   but 1.6–2.3× round 1's tokens. Suggest it for a high-stakes design doc or plan; don't use it by default.
-- One blocking bar for every round: a concrete failure in normal use, or a broken stated invariant.
+- One blocking bar for every round: a concrete failure in normal use, or a broken stated invariant. A fix causes a
+  new blocker only when it breaks something concrete; an incomplete fix keeps its own item open instead.
+- **Disagreements go to the user, once.** A blocker that keeps coming back is usually a design trade-off, not a
+  bug. The script flags it as `DISPUTED`; the user decides, and `decide` makes the decision final for Codex.
 - **Fix rules (yours).** These matter as much as the prompts:
   1. Spell every fix out completely. A vague fix ("add a guard", "handle the race") is what the next round probes.
   2. **Prefer cutting scope, stating a limit, or deferring to implementation over adding a new mechanism.** Each new
@@ -86,6 +89,7 @@ The output ends with these lines:
 - `NEXT_ROUND` (`follow-up`, `full`, `extra` or `none`);
 - `OPEN_BLOCKERS`;
 - `CHAIN`;
+- `DISPUTED`;
 - `SNAPSHOT`;
 - `TOKENS`;
 - `TIME`;
@@ -113,11 +117,19 @@ Exit codes:
 2. Round cap reached (exit 5): stop. Report `REQUEST_CHANGES` and the open IDs honestly, and tell the user they can
    ask for an extra round, which only verifies the fixes. If a standing rule says to fold the last findings in, do
    so and say they are unverified by Codex.
-3. `CHAIN` is not `none`: a blocker came from a fix that itself came from a fix. **The chain rule:** don't patch the
+3. `DISPUTED` is not `none`: a blocker stayed open through two checks, or Codex rejected your decline. **Don't
+   argue another round.** Ask the user (AskUserQuestion), putting both positions from the report's "Disputed"
+   section side by side: Codex's objection and last check, and the author's position with your evidence. Then:
+   - **the user accepts the trade-off**: run `codex-review decide <REVIEW_ID> <ID> --reason "<their reason>"`.
+     The finding stops blocking, no Codex round runs, and every later round is told the decision is final and
+     never to raise it again in any wording. Don't send it in the response file. Also run `decide` when the cap
+     was reached: it can turn the verdict into `APPROVE` without another round;
+   - **the user sides with Codex**: fix exactly what the last check says, and go on to step 5.
+4. `CHAIN` is not `none`: a blocker came from a fix (`R4-1<-R1-1`, or longer). **The chain rule:** don't patch the
    newest symptom. Rework that area at its root, so the rule is stated once, in one place, and the other sections
-   refer to it. Say that you did, then go on to step 4 with the rounds that are left. Stop for the user only when the
+   refer to it. Say that you did, then go on to step 5 with the rounds that are left. Stop for the user only when the
    only fix is a scope cut, since scope cuts are the user's call.
-4. Otherwise:
+5. Otherwise:
    - fold the fixes in, following the fix rules;
    - write a response file with one line per open finding:
      ```
@@ -152,7 +164,8 @@ a blocker you think is serious. When the user asks for more rounds after the cap
    round's fixes caused is recorded as non-blocking and marked "outside the extra round's scope". If one looks
    serious, offer a new review rather than more rounds.
 4. The cap check still comes first: if it ends with exit 5 again, stop and report as in step 2. If `CHAIN` is not
-   `none` and rounds the user authorised are left, apply the chain rule (§4 step 3) before the next one.
+   `none` and rounds the user authorised are left, apply the dispute and chain rules (§4 steps 3–4) before the
+   next one.
 
 ## 5. Report
 

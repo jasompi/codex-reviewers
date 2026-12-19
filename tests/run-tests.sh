@@ -290,7 +290,7 @@ echo more >> a.txt; run_more again "$ID" --response "$T/resp4"
 check "again after an approved last round exits 0" test "$RC" -eq 0
 cd "$HERE"
 
-# CHAIN: a blocker introduced by a fix that was itself introduced by a fix.
+# CHAIN: a blocker introduced by a fix, with its whole ancestry; follow-ups get the fix history.
 R="$(new_repo)"; cd "$R" && echo change >> a.txt
 answers "$T/ans-chain" \
   "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" \
@@ -298,9 +298,11 @@ answers "$T/ans-chain" \
   "{\"summary\":\"s\",\"prior\":[{\"id\":\"R2-1\",\"status\":\"resolved\",\"note\":\"\"}],\"findings\":[$(finding true R2-1)]}"
 run code --max-rounds 4; ID="$(review_id)"
 echo r2 >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --response "$T/r"
-check "one level of fix-introduced is not a chain" grep -q '^CHAIN: none$' <<<"$OUT"
+check "one level of fix-introduced is a CHAIN" grep -q '^CHAIN: R2-1<-R1-1$' <<<"$OUT"
 echo r3 >> a.txt; echo "R2-1: fixed: y" > "$T/r"; run_more again "$ID" --response "$T/r"
 check "two levels are a CHAIN" grep -q '^CHAIN: R3-1<-R2-1<-R1-1$' <<<"$OUT"
+check "a fix-caused item carries its fix history to Codex" grep -q 'Fix history: a fix caused this blocker (R2-1 <- R1-1)' <(prompt_of 3)
+check "follow-ups state the bar for fix-caused blockers" grep -q 'A fix causes a new \*\*blocker\*\* only when' <(prompt_of 2)
 cd "$HERE"
 
 # Extra rounds: only on request, verify-only, never full, and saved only when the round succeeds.
@@ -426,6 +428,32 @@ check "failed rounds save no state" test "$(ls "$CODEX_REVIEW_DIR" | wc -l)" -eq
 CODEX_REVIEW_TIMEOUT=97 run code
 sleep 1
 check "a fast run leaves no watchdog timer behind" bash -c '! pgrep -f "[s]leep 97" >/dev/null'
+cd "$HERE"
+
+# Disputes and decide: a blocker open after two checks is DISPUTED; decide closes it as a trade-off.
+R="$(new_repo)"; cd "$R" && echo change >> a.txt
+answers "$T/ans-dispute" \
+  "{\"summary\":\"s\",\"prior\":[],\"findings\":[$(finding true)]}" \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"STILL-WRONG-1"}],"findings":[]}' \
+  '{"summary":"s","prior":[{"id":"R1-1","status":"open","note":"STILL-WRONG-2"}],"findings":[]}' \
+  '{"summary":"s","prior":[],"findings":[]}'
+run code --max-rounds 5; ID="$(review_id)"
+echo r2 >> a.txt; echo "R1-1: fixed: x" > "$T/r"; run_more again "$ID" --response "$T/r"
+check "one open check is not a dispute" grep -q '^DISPUTED: none$' <<<"$OUT"
+echo r3 >> a.txt; echo "R1-1: fixed: y" > "$T/r"; run_more again "$ID" --response "$T/r"
+check "two open checks are a dispute" grep -q '^DISPUTED: R1-1$' <<<"$OUT"
+check "the dispute shows both positions" bash -c 'grep -q "Last check: STILL-WRONG-2" <<<"$1" && grep -q "Author: fixed: y" <<<"$1"' _ "$OUT"
+run_more decide "$ID" R1-1;  check "decide needs a reason" test "$RC" -eq 2
+run_more decide "$ID" R9-9 --reason r;  check "decide refuses an unknown finding" test "$RC" -eq 2
+run_more decide "$ID" R1-1 --reason "USER-ACCEPTS-AUTHORED-REPEATS"
+check "decide closes the blocker" bash -c 'grep -q "^VERDICT: APPROVE" <<<"$1" && grep -q "^OPEN_BLOCKERS: none" <<<"$1"' _ "$OUT"
+check "decide runs no Codex round" test "$(calls_of)" -eq 3
+run_more decide "$ID" R1-1 --reason again;  check "decide twice is refused" test "$RC" -eq 2
+echo r4 >> a.txt; : > "$T/r"; run_more again "$ID" --response "$T/r"
+check "later rounds are told the trade-off is final" grep -q 'Decision: USER-ACCEPTS-AUTHORED-REPEATS' <(prompt_of 4)
+check "a trade-off is not sent as a ledger item" bash -c '! sed -n "/^# The ledger/,/^# Decided/p" "$1" | grep -q "R1-1"' _ "$MOCK_STATE/prompt-4"
+check "the report lists the trade-off" grep -q 'Accepted trade-offs (the user.s decision): R1-1' <<<"$OUT"
+run_more status "$ID"; check "status lists trade-offs" grep -q '^TRADEOFFS: R1-1$' <<<"$OUT"
 cd "$HERE"
 
 R="$(new_repo)"; OUT="$(cd "$R" && MOCK_STATE="$T/mock-clean" "$SCRIPT" code 2>&1)"; RC=$?

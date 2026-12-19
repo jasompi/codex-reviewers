@@ -54,9 +54,10 @@ So the plugin:
 4. **Computes the verdict in the script.** Codex answers in a strict JSON schema (`--output-schema`). The script
    assigns stable IDs, keeps a `fixed` claim open until Codex verifies it, and says APPROVE only when no blocker is
    open. Each finding names the other places a correct fix must keep consistent (`related`, shown as "Keep
-   consistent"), because most blockers a fix causes are "the new X contradicts §Y". A finding whose fix caused a
-   finding whose fix caused it is reported as a `CHAIN`, the signal to rework that area at its root instead of
-   patching again.
+   consistent"), because most blockers a fix causes are "the new X contradicts §Y". A blocker that a fix caused is
+   reported as a `CHAIN` (`R4-1<-R1-1`), the signal to rework that area at its root instead of patching again. A
+   blocker still open after two checks is reported as `DISPUTED`, with both positions, so you can decide:
+   `decide` records your decision to accept the trade-off, and later rounds never raise it again.
 5. **Caps rounds** (`--max-rounds`, default 5) and reports the last verdict honestly (exit 5). Only you can go past
    the cap: `again … --extra-rounds N`. A round past the cap is an **extra round**. It checks only each open
    finding's fix, against the last round's note on it, and what the fix changed, with the follow-up budget, and it
@@ -127,6 +128,7 @@ codex-review code --branch main --preset security
 codex-review again <REVIEW_ID> --response responses.txt         # the next round
 codex-review again <REVIEW_ID> --response r.txt --extra-rounds 1 # one verify-only round past the cap
 codex-review status [<REVIEW_ID>]                               # per-round tokens and time; no ID lists reviews
+codex-review decide <REVIEW_ID> R1-1 --reason "..."             # the user accepts a disputed finding as a trade-off
 ```
 
 The response file has one line per open finding:

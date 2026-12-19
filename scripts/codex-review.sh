@@ -10,6 +10,8 @@
 #   codex-review code   [scope] [options]                              round 1 of a code review
 #   codex-review again  ID --response FILE [--extra-rounds N]          the next round
 #   codex-review status [ID]                                           rounds, tokens, open blockers
+#   codex-review decide ID FINDING --reason TEXT                       record the user's decision to accept
+#                                                                      a disputed finding as a trade-off
 #                                                                      (no ID: list recent reviews)
 #
 #   code scopes: --uncommitted (default)   staged, unstaged and untracked changes
@@ -46,6 +48,9 @@
 #                A round past the original cap is an extra round: it verifies the fixes and what they
 #                changed (never a full review), and a new blocker that none of its fixes caused is
 #                recorded as non-blocking. The new cap is saved only if the round succeeds.
+#
+#   decide: only on the user's decision. The finding is closed as an accepted trade-off, stops
+#                blocking, and every later round is told never to raise it again in any wording.
 #
 # Environment:
 #   CODEX_REVIEW_DIR            state directory (default: $TMPDIR/codex-reviews)
@@ -384,22 +389,29 @@ round_kind_in() {
     elif any((.full_rounds // [1])[]; . == $n) then "full" else "follow-up" end' "$1"
 }
 
+# JQ_CHAIN — jq def: chain($all) is the ids of the fixes an item descends from, nearest first.
+JQ_CHAIN='def chain($all): if (.introduced_by // "") != "" then .introduced_by as $p
+  | ([ $all[] | select(.id == $p) ] | first) as $pf | if $pf then [$pf.id] + ($pf | chain($all)) else [] end else [] end;'
+# JQ_DISPUTED — jq def: an open blocker still open after two checks, or whose decline Codex rejected.
+JQ_DISPUTED='def disputed: .blocking and .status == "open"
+  and (((.open_checks // 0) >= 2) or (((.response // "") | test("^declined")) and (.last_check.status // "") == "open"));'
+
 # render DIR ROUND — prints round ROUND's report (and saves it as round-N.md).
 render() {
   local dir="$1" n="$2" ledger="$1/ledger.json" meta="$1/meta.json"
-  local verdict open chain sha max total_line round_line kind tag=""
+  local verdict open chain disputed sha max total_line round_line kind tag=""
   max=$(jq -r .max_rounds "$meta")
   kind="$(round_kind_in "$meta" "$n")"
   if [[ "$kind" == extra ]]; then tag=" (extra round)"; elif [[ "$kind" == full && $n -gt 1 ]]; then tag=" (full review)"; fi
   sha=$(jq -r ".snapshots[\"$n\"]" "$meta")
   verdict=$(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$ledger")
   open=$(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$ledger")
-  chain=$(jq -r --argjson n "$n" '
+  chain=$(jq -r --argjson n "$n" "$JQ_CHAIN"'
       . as $all
       | [ .[] | select(.round == $n and .blocking and .status == "open" and .introduced_by != "")
-          | . as $f | ($all[] | select(.id == $f.introduced_by and .introduced_by != "")) as $p
-          | "\($f.id)<-\($p.id)<-\($p.introduced_by)" ]
+          | ([.id] + chain($all)) | join("<-") ]
       | if length == 0 then "none" else join(",") end' "$ledger")
+  disputed=$(jq -r "$JQ_DISPUTED"'[.[] | select(disputed) | .id] | if length == 0 then "none" else join(",") end' "$ledger")
   round_line=$(jq -r '"input=\(.input) cached=\(.cached) output=\(.output) reasoning=\(.reasoning) calls=\(.calls // "n/a")"' "$dir/usage-$n.json")
   total_line=$(jq -s -r '"input=\(map(.input)|add) cached=\(map(.cached)|add) output=\(map(.output)|add)"' "$dir"/usage-*.json)
   {
@@ -433,6 +445,21 @@ render() {
       echo
       echo "An extra round only verifies fixes: a finding outside its scope (not caused by one of this round's fixes) is recorded as non-blocking. A new review can take it up."
     fi
+    if [[ "$disputed" != none ]]; then
+      echo
+      echo "## Disputed: the user decides"
+      echo
+      echo "These blockers stayed open through repeated fixes or a decline. Put both positions to the user. If they accept the trade-off, record it with \`codex-review decide $(basename "$dir") <ID> --reason \"<their reason>\"\`; it then stops blocking and is never raised again."
+      echo
+      jq -r "$JQ_DISPUTED"'.[] | select(disputed)
+        | "- **\(.id)** [`\(.location)`], checked open \(.open_checks // 1) time(s)\n  - Codex: \(.problem) Last check: \(.last_check.note // "none")\n  - Codex suggests: \(.fix)\n  - Author: \(if (.response // "") == "" then "(no response)" else .response end)"' "$ledger"
+    fi
+    local tradeoffs
+    tradeoffs=$(jq -r '[.[] | select(.status == "tradeoff") | .id] | join(",")' "$ledger")
+    if [[ -n "$tradeoffs" ]]; then
+      echo
+      echo "Accepted trade-offs (the user's decision): $tradeoffs."
+    fi
     local deferred
     deferred=$(jq -r '[ .[] | select(.blocking | not) ] | length' "$ledger")
     if [[ $deferred -gt 0 ]]; then
@@ -445,6 +472,7 @@ render() {
     echo "NEXT_ROUND: $(if [[ $n -ge $max ]]; then echo none; else round_kind_in "$meta" $((n + 1)); fi)"
     echo "OPEN_BLOCKERS: $open"
     echo "CHAIN: $chain"
+    echo "DISPUTED: $disputed"
     echo "SNAPSHOT: sha256 $sha"
     echo "TOKENS: round $round_line | total $total_line"
     echo "TIME: round $(fmt_secs "$(jq -r .seconds "$dir/usage-$n.json")") | total $(fmt_secs "$(jq -s 'map(.seconds)|add' "$dir"/usage-*.json)")"
@@ -757,9 +785,10 @@ again_review() {
   [[ -s "$delta" ]] || echo "(no change to the target; the author declined or deferred findings)" > "$delta"
 
   local items="$WORK/ledger-items.md"
-  jq -r '.[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted"))
-         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\(if (.related // "") != "" then "\n  - Keep consistent: \(.related)" else "" end)\(if .last_check then "\n  - Last check, round \(.last_check.round) (\(.last_check.status)): \(.last_check.note)" else "" end)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
-  local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted")) | .id ]' "$ledger")"
+  jq -r "$JQ_CHAIN"'. as $all | .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted" and .status != "tradeoff"))
+         | chain($all) as $c
+         | "- **\(.id)** (\(if .blocking then "BLOCKING" else "non-blocking" end), \(.severity)) [`\(.location)`]: \(.problem)\n  - Suggested fix: \(.fix)\(if (.related // "") != "" then "\n  - Keep consistent: \(.related)" else "" end)\(if .last_check then "\n  - Last check, round \(.last_check.round) (\(.last_check.status)): \(.last_check.note)" else "" end)\(if ($c | length) > 0 then "\n  - Fix history: a fix caused this blocker (\(([.id] + $c) | join(" <- "))). Patching the newest symptom tends to cause the next one: if you suggest a fix, prefer reworking that area at its root, stating a limit, or cutting scope." else "" end)\n  - Author: \(if .response == "" then "(no response)" else .response end)"' "$ledger" > "$items"
+  local sent; sent="$(jq -c '[ .[] | select(.status == "open" or (.response != "" and .status != "resolved" and .status != "accepted" and .status != "tradeoff")) | .id ]' "$ledger")"
 
   # A full round re-reviews the whole target with round 1's budget, and is told what is already settled.
   # An extra round (past the planned cap, only on request) is never full: it verifies this round's fixes.
@@ -785,8 +814,18 @@ again_review() {
       echo
       echo "# Already settled (never report these again)"
       echo
-      jq -r --argjson sent "$sent" '[ .[] | select(.id as $i | $sent | index($i) | not) ]
+      jq -r --argjson sent "$sent" '[ .[] | select(.status != "tradeoff" and (.id as $i | $sent | index($i) | not)) ]
         | if length == 0 then "(none)" else .[] | "- **\(.id)** (\(.status)) [`\(.location)`]: \(.problem)" end' "$ledger"
+    fi
+    if jq -e 'any(.[]; .status == "tradeoff")' "$ledger" >/dev/null; then
+      echo
+      echo "# Decided trade-offs (the user's final decision)"
+      echo
+      echo "The user weighed each of these against the author's position and accepted the trade-off. They are closed."
+      echo "Never report them again, in any wording, blocking or not, and never report a finding whose fix would undo"
+      echo "one of these decisions."
+      echo
+      jq -r '.[] | select(.status == "tradeoff") | "- **\(.id)** [`\(.location)`]: \(.problem)\n  - Decision: \(.decision.reason)"' "$ledger"
     fi
     echo
     echo "# What to review"
@@ -839,6 +878,7 @@ again_review() {
       | map(($st[0][.id]) as $p
             | if $p == null then .
               else .last_check = { round: $n, status: $p.status, note: $p.note }
+                | .open_checks = (if $p.status == "open" then (.open_checks // 0) + 1 else (.open_checks // 0) end)
                 | if $p.status == "open" then .status = (if .blocking then "open" else "noted" end)
                   elif $p.status == "accepted" and ((.response | test("^(declined|deferred)")) | not) then .
                   else .status = $p.status end
@@ -864,6 +904,36 @@ again_review() {
   for f in round-$n.json events-$n.jsonl usage-$n.json snapshot-$n.txt ledger.json meta.json; do mv "$dir/$f.tmp" "$dir/$f"; done
   render "$dir" "$n"
   finish_code "$dir" "$n"
+}
+
+# decide ID FINDING --reason TEXT — the user accepts a finding as a trade-off. No Codex run.
+decide_review() {
+  [[ $# -ge 2 ]] || die "usage: codex-review decide ID FINDING --reason TEXT"
+  local dir fid="$2" reason=""; dir="$(resolve_id "$1")"; shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --reason) [[ $# -ge 2 ]] || die "--reason needs text"; reason="$2"; shift 2 ;;
+      *) die "unknown argument '$1'" ;;
+    esac
+  done
+  [[ -n "${reason// /}" ]] || die "decide needs --reason TEXT: the user's reason for accepting the trade-off"
+  need_tools
+  local led="$dir/ledger.json" st
+  st="$(jq -r --arg id "$fid" '[.[] | select(.id == $id) | .status] | first // ""' "$led")"
+  [[ -n "$st" ]] || die "no finding '$fid' in review $(basename "$dir")"
+  case "$st" in
+    open|noted) ;;
+    tradeoff) die "$fid is already an accepted trade-off" ;;
+    *) die "$fid is already $st; only an open or noted finding can be decided" ;;
+  esac
+  local round; round=$(jq -r .round "$dir/meta.json")
+  jq --arg id "$fid" --arg reason "$reason" --argjson r "$round" \
+     'map(if .id == $id then .status = "tradeoff" | .decision = { round: $r, reason: $reason } else . end)' \
+     "$led" > "$led.tmp" && mv "$led.tmp" "$led" || die "cannot update $led"
+  echo "codex-review: $fid recorded as an accepted trade-off. Later rounds are told never to raise it again."
+  echo "VERDICT: $(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$led")"
+  echo "OPEN_BLOCKERS: $(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$led")"
+  echo "REVIEW_ID: $(basename "$dir")"
 }
 
 status_review() {
@@ -898,6 +968,8 @@ status_review() {
   echo
   echo "VERDICT: $(jq -r 'if any(.[]; .blocking and .status=="open") then "REQUEST_CHANGES" else "APPROVE" end' "$dir/ledger.json")"
   echo "OPEN_BLOCKERS: $(jq -r '[.[] | select(.blocking and .status=="open") | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
+  echo "DISPUTED: $(jq -r "$JQ_DISPUTED"'[.[] | select(disputed) | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
+  echo "TRADEOFFS: $(jq -r '[.[] | select(.status == "tradeoff") | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
   echo "NON_BLOCKING: $(jq -r '[.[] | select(.blocking | not) | .id] | if length == 0 then "none" else join(",") end' "$dir/ledger.json")"
   # Has the target moved since the last reviewed round?
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")" || exit 0
@@ -919,6 +991,7 @@ case "$CMD" in
   plan|design|code) start_review "$CMD" "$@" ;;
   again)            again_review "$@" ;;
   status)           status_review "$@" ;;
+  decide)           decide_review "$@" ;;
   -h|--help|help)   usage ;;
-  *)                die "unknown command '$CMD' (plan|design|code|again|status)" ;;
+  *)                die "unknown command '$CMD' (plan|design|code|again|status|decide)" ;;
 esac
